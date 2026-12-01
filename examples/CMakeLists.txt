@@ -78,6 +78,12 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "Windows")
   )
 endif()
 
+if(NOT MSVC)
+  # Measures stack depth with __builtin_frame_address.
+  set(stdexec_examples ${stdexec_examples}
+                       "example.serial_gate : serial_gate/serial_gate.cpp")
+endif()
+
 if(LINUX)
   set(stdexec_examples ${stdexec_examples} "example.io_uring : io_uring.cpp")
 endif()
