@@ -160,8 +160,8 @@ each iteration, binding the stored child every time. Over 100 iterations
 
 | Moves (copies) | stdexec | eager | forward | eager+start | eager+split |
 |---|---|---|---|---|---|
-| `repeat_n(then(just(), fn capturing c))` | 402 (100) | 1 (0) | 1 (0) | 1 (0) | 1 (100) |
-| `repeat_n(then(just(c), drop))` | 402 (100) | 101 (100) | 1 (100) | 101 (100) | 101 (200) |
+| `repeat_n(then(just(), fn capturing c))` | 101 (100) | 1 (0) | 1 (0) | 1 (0) | 1 (100) |
+| `repeat_n(then(just(c), drop))` | 101 (100) | 101 (100) | 1 (100) | 101 (100) | 101 (200) |
 
 `exec::repeat_n` reconnects a copy of its child every iteration, captures
 included; bound to a stored sender, `repeat_n` never copies what its child
@@ -229,23 +229,23 @@ which requires every sender but the last to send no values, so `s` is
                               stdexec          eager          forward        eager+start      eager+split
                            -------------   -------------   -------------   -------------   -------------
                            bytes   moves   bytes   moves   bytes   moves   bytes   moves   bytes   moves
-let_value(just(v), fn)       552   2 (0)     568   3 (0)     568   2 (0)     568   3 (0)     536   3 (0)
+let_value(just(v), fn)       560   2 (0)     568   3 (0)     568   2 (0)     568   3 (0)     536   3 (0)
   ... overlapped_layout                      568   4 (0)     568   3 (0)     560   4 (0)     280   4 (0)
   ... scoped_layout                          568   3 (0)     568   2 (0)     560   3 (0)     536   3 (0)
-sequence(s, just(v))         560   4 (0)     568   3 (0)     568   1 (0)     552   3 (0)     552   4 (0)
+sequence(s, just(v))         568   2 (0)     568   3 (0)     568   1 (0)     552   3 (0)     552   4 (0)
 then(just(v), fn)             24   3 (0)      40   5 (0)      40   3 (0)      32   5 (0)      24   5 (0)
-when_all of two just(v)     1072   6 (0)    1088   8 (0)    1088   4 (0)    1080   8 (0)    1080   8 (0)
-finally(just(v), just())*    576   3 (0)     568   4 (0)     568   2 (0)     568   4 (0)     552   4 (0)
+when_all of two just(v)     1088   6 (0)    1088   8 (0)    1088   4 (0)    1080   8 (0)    1080   8 (0)
+finally(just(v), just())*    584   2 (0)     568   4 (0)     568   2 (0)     568   4 (0)     552   4 (0)
   ... overlapped_layout                      560   5 (0)     560   3 (0)     560   5 (0)     296   5 (0)
 
 * with libc++, finally takes 560 bytes under eager+split
 ```
 
 Under `stored_sender`, binding makes values move once, into the root, and
-then be used in place. `forward_results` comes out at or below stdexec in
-every row but `let_value`'s with `overlapped_layout`, whose extra move buys
-no bytes here (see below). `eager_teardown` pays one more move per algorithm
-that tears down, which puts it above stdexec in every row but `sequence`'s.
+then be used in place. `forward_results` comes out at or below stdexec in every
+row but the two with `overlapped_layout`, whose extra move buys no bytes
+here (see below). `eager_teardown` pays one more move per algorithm that
+tears down, which puts it above stdexec in every row.
 The cost of binding is in bytes: the stored sender keeps every level's data
 for the whole operation, so nothing a later phase could reuse is moved out
 of it. That's why `overlapped_layout` saves nothing there: `just`'s value
@@ -298,8 +298,8 @@ sender's completion scheduler when it has exactly one kind of completion,
 built with stdexec's own helper. Both children's operations are alive at
 once, so the final sender's operation can't reuse the initial sender's
 bytes, even under `overlapped_layout`; under `stored_sender`, `finally`
-still comes out 8 bytes smaller than `exec::finally`, and under
-`forward_results` moves less.
+still comes out 16 bytes smaller than `exec::finally`, and under
+`forward_results` moves as little.
 
 `associate` is the C++26 algorithm whose lifetimes fit phases least
 well: the association it takes from its scope must already exist at
