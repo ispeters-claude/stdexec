@@ -37,8 +37,10 @@ namespace frames::typestate
     // What final's environment adds to the receiver's, given initial,
     // used as CvInitial: as exec::finally does.
     template <class CvInitial, class Env>
-    using finally_env2_t = STDEXEC::
-      __secondary_env_t<CvInitial, Env, ex::set_value_t, ex::set_error_t, ex::set_stopped_t>;
+    using finally_env2_t = std::invoke_result_t<
+      STDEXEC::__mk_secondary_env_t<ex::set_value_t, ex::set_error_t, ex::set_stopped_t>,
+      CvInitial,
+      Env>;
 
     template <class CvInitial, class Env>
     using final_env_t =
