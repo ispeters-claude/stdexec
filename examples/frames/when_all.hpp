@@ -15,6 +15,11 @@
 #include <utility>
 #include <variant>
 
+#if defined(__GNUC__)
+#  pragma GCC diagnostic push
+#  pragma GCC diagnostic ignored "-Winvalid-offsetof"
+#endif
+
 namespace frames::typestate
 {
   // when_all(sndrs...): one phase, holding a child for each sender, all
@@ -276,6 +281,18 @@ namespace frames::typestate
         phases_.on_connect(this, incoming...);
       }
 
+      template <std::size_t I, class Child>
+      static auto from_child(child_tag<I>, Child* child) noexcept -> opstate*
+      {
+        using slot_t = child_slot<I>;
+        static_assert(std::is_same_v<Child, child_t<I>>,
+                      "a receiver can only be rebuilt from the operation it was connected to");
+        auto* children = static_cast<children_t*>(
+          detail::before<slot_t>(child, offsetof(slot_t, child)));
+        return phased_t::op_of_phase(
+          detail::before<running>(children, offsetof(running, children)));
+      }
+
       void start() & noexcept
       {
         phases_.begin([](running& phase) noexcept
@@ -419,7 +436,10 @@ namespace frames::typestate
         }
       }
 
-      phased<Rcvr, maybe_const<Const, parts<member<Is>...>>, nothing, running> phases_;
+      using phased_t =
+        phased<opstate, Rcvr, maybe_const<Const, parts<member<Is>...>>, nothing, running>;
+
+      phased_t phases_;
     };
   };
 
@@ -431,3 +451,7 @@ namespace frames::typestate
       {static_cast<Sndrs&&>(sndrs)}...};
   }
 }  // namespace frames::typestate
+
+#if defined(__GNUC__)
+#  pragma GCC diagnostic pop
+#endif

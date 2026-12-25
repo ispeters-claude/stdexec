@@ -170,6 +170,18 @@ namespace frames::typestate
         phases_.on_connect(this, incoming...);
       }
 
+      template <class Child>
+      static auto from_child(running_tag, Child* child) noexcept -> opstate*
+      {
+        return phased_t::template op_of<running>(child);
+      }
+
+      template <class Child>
+      static auto from_child(final_tag, Child* child) noexcept -> opstate*
+      {
+        return phased_t::op_of_slot(child);
+      }
+
       void start() & noexcept
       {
         phases_.begin(start_child, this);
@@ -223,13 +235,16 @@ namespace frames::typestate
           });
       }
 
-      typename phased_with<
+      using phased_t = typename phased_with<
+        opstate,
         Rcvr,
         maybe_const<Const, parts<&finally_sender::initial_, &finally_sender::final_>>,
         env2_t,
         running,
         finalizing,
-        results_t>::type phases_;
+        results_t>::type;
+
+      phased_t phases_;
     };
   };
   template <class Initial, class Final>

@@ -93,6 +93,12 @@ namespace frames::typestate
         return phases_.template part<&repeat_n_sender::sndr_>();
       }
 
+      template <class Child>
+      static auto from_child(iteration_tag, Child* child) noexcept -> opstate*
+      {
+        return phased_t::template op_of<iteration>(child);
+      }
+
       void start() & noexcept
       {
         phases_.begin(
@@ -130,7 +136,9 @@ namespace frames::typestate
         phases_.template finish<iteration>(Tag(), static_cast<As&&>(as)...);
       }
 
-      phased<Rcvr, parts_t, carried, iteration> phases_;
+      using phased_t = phased<opstate, Rcvr, parts_t, carried, iteration>;
+
+      phased_t phases_;
     };
   };
 

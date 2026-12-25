@@ -81,7 +81,7 @@ namespace frames::typestate
         return phases_.template part<&just_sender::values_>();
       }
 
-      phased<Rcvr, parts_t, nothing, ready> phases_;
+      phased<opstate, Rcvr, parts_t, nothing, ready> phases_;
     };
   };
 

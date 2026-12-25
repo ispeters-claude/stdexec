@@ -84,6 +84,12 @@ namespace frames::typestate
         phases_.on_connect(this, incoming...);
       }
 
+      template <class Child>
+      static auto from_child(running_tag, Child* child) noexcept -> opstate*
+      {
+        return phased_t::template op_of<running>(child);
+      }
+
       void start() & noexcept
       {
         phases_.begin(start_child, this);
@@ -106,7 +112,9 @@ namespace frames::typestate
         phases_.template finish<running>(Tag(), static_cast<As&&>(as)...);
       }
 
-      phased<Rcvr, parts_t, nothing, running> phases_;
+      using phased_t = phased<opstate, Rcvr, parts_t, nothing, running>;
+
+      phased_t phases_;
     };
   };
 

@@ -87,6 +87,18 @@ namespace frames::typestate
         phases_.on_connect(this, incoming...);
       }
 
+      template <class Child>
+      static auto from_child(first_tag, Child* child) noexcept -> opstate*
+      {
+        return phased_t::template op_of<first>(child);
+      }
+
+      template <class Child>
+      static auto from_child(second_tag, Child* child) noexcept -> opstate*
+      {
+        return phased_t::template op_of<second>(child);
+      }
+
       void start() & noexcept
       {
         phases_.begin(start_child, this);
@@ -112,7 +124,9 @@ namespace frames::typestate
 
       using parts_t = maybe_const<Const, parts<&sequence_sender::sndr1_, &sequence_sender::sndr2_>>;
 
-      phased<Rcvr, parts_t, nothing, first, second> phases_;
+      using phased_t = phased<opstate, Rcvr, parts_t, nothing, first, second>;
+
+      phased_t phases_;
     };
   };
 

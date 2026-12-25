@@ -188,6 +188,14 @@ namespace frames::typestate
       // does; under split_sender, it's connected from the operation's copy.
       struct bound_rcvr : phase_receiver<opstate, Rcvr, running_tag>
       {
+        template <class ChildOp>
+        static auto make_receiver_for(ChildOp* child) noexcept -> bound_rcvr
+        {
+          return {{opstate::from_child(running_tag(), child)}};
+        }
+
+        auto operator==(bound_rcvr const &) const noexcept -> bool = default;
+
         [[nodiscard]]
         auto bound_sender() const noexcept -> Sndr const &
         {
@@ -197,9 +205,24 @@ namespace frames::typestate
 
       using rcvr_t =
         std::conditional_t<Const, bound_rcvr, phase_receiver<opstate, Rcvr, running_tag>>;
-      using child_t = std::conditional_t<Const,
-                                         bind_result_t<Sndr const, rcvr_t>,
-                                         ex::connect_result_t<Sndr, rcvr_t>>;
+
+      // A child that Const rules out mustn't even be named: that would
+      // instantiate an operation that insists on being the child its receiver
+      // is rebuilt from.
+      template <class R>
+      struct bound_child
+      {
+        using type = bind_result_t<Sndr const, R>;
+      };
+
+      template <class R>
+      struct connected_child
+      {
+        using type = ex::connect_result_t<Sndr, R>;
+      };
+
+      using child_t =
+        typename std::conditional_t<Const, bound_child<rcvr_t>, connected_child<rcvr_t>>::type;
 
       struct running
       {
@@ -254,6 +277,12 @@ namespace frames::typestate
         {
           phases_.template on_connect<refused>(this);
         }
+      }
+
+      template <class Child>
+      static auto from_child(running_tag, Child* child) noexcept -> opstate*
+      {
+        return phased_t::template op_of<running>(child);
       }
 
       void start() & noexcept
@@ -345,8 +374,14 @@ namespace frames::typestate
         return static_cast<typename data_t::guard_t&&>(sndr);
       }
 
-      phased<Rcvr, maybe_const<Const, parts<&associate_sender::data_>>, Assoc, running, refused>
-        phases_;
+      using phased_t = phased<opstate,
+                              Rcvr,
+                              maybe_const<Const, parts<&associate_sender::data_>>,
+                              Assoc,
+                              running,
+                              refused>;
+
+      phased_t phases_;
     };
   };
 

@@ -70,6 +70,13 @@
 #  include <sanitizer/asan_interface.h>
 #endif
 
+// Rebuilding a receiver from where its operation is takes offsetof, which
+// GCC and Clang support for these types, though not every compiler has to.
+#if defined(__GNUC__)
+#  pragma GCC diagnostic push
+#  pragma GCC diagnostic ignored "-Winvalid-offsetof"
+#endif
+
 namespace frames::typestate
 {
   namespace ex = stdexec;
@@ -438,8 +445,33 @@ namespace frames::typestate
       alignas(Align) std::byte bytes[Size];
     };
 
+    // The To that holds what's at member, offset bytes into it.
+    template <class To, class Member>
+    auto before(Member* member, std::size_t offset) noexcept -> To*
+    {
+      return reinterpret_cast<To*>(reinterpret_cast<std::byte*>(member) - offset);
+    }
+
     // Distinct empty types: two empty members of one type can't share an
     // address.
+    struct no_receiver
+    {};
+
+    // What an operation stores of a receiver it was connected with: nothing,
+    // if it can rebuild it.
+    template <bool Inlined, class Rcvr>
+    auto store_receiver([[maybe_unused]] Rcvr& rcvr)
+    {
+      if constexpr (Inlined)
+      {
+        return no_receiver();
+      }
+      else
+      {
+        return static_cast<Rcvr&&>(rcvr);
+      }
+    }
+
     struct no_carried_values
     {};
 
@@ -848,6 +880,25 @@ namespace frames::typestate
   // live again, so this catches what eager teardown leaves dead. The same
   // goes for values received under overlapped_layout or scoped_layout.
 
+  // Op is the operation whose member `phases_` this is. An operation stores
+  // no receiver that can be rebuilt from where the operation is
+  // (stdexec::inlinable_receiver): receiver() rebuilds it on demand. That
+  // takes the algorithm's help, since only it knows which child completes
+  // through which receiver: from_child(Tag, child) returns the operation
+  // that holds child, most often as
+  //
+  //   op_of<Phase>(child)
+  //       the operation whose phase Phase holds child as `child`.
+  //
+  //   op_of_slot(child)
+  //       the operation whose slot holds child as `child`.
+  //
+  //   op_of_phase(phase)
+  //       the operation that holds phase.
+  //
+  // They compute addresses and read nothing, so child may still be under
+  // construction.
+
   template <class Data, class Sndr, class Rcvr>
   struct part_child;
 
@@ -877,7 +928,7 @@ namespace frames::typestate
     std::is_same_v<typename policies_of_t<ex::env_of_t<Rcvr>>::data, stored_sender>
     && requires(Rcvr const & r) { r.bound_sender(); };
 
-  template <class Rcvr, class Parts, class Carried, class First, class... Rest>
+  template <class Op, class Rcvr, class Parts, class Carried, class First, class... Rest>
   class phased
   {
     using policies_t = policies_of_t<ex::env_of_t<Rcvr>>;
@@ -887,6 +938,8 @@ namespace frames::typestate
     using Data       = typename policies_t::data;
 
     static constexpr unsigned char none = 0xff;
+
+    static constexpr bool inlines_receiver = ex::inlinable_receiver<Rcvr, Op>;
 
     // What the connected and completed states hold (see above).
     static constexpr bool connected_holds_phase = std::is_same_v<Entry, connect_entry>;
@@ -1067,10 +1120,16 @@ namespace frames::typestate
     // operation only reads it.
     template <class CarriedInit, class... Incoming>
     phased(Rcvr rcvr, CarriedInit&& carried, Incoming&... incoming)
-      : rcvr_(static_cast<Rcvr&&>(rcvr))
+      : rcvr_(detail::store_receiver<inlines_receiver>(rcvr))
       , carried_(static_cast<CarriedInit&&>(carried))
       , parts_(make_parts(incoming...))
-    {}
+    {
+      if constexpr (inlines_receiver && std::equality_comparable<Rcvr>)
+      {
+        // Whatever holds the operation must have it where from_child says.
+        STDEXEC_ASSERT(receiver() == rcvr);
+      }
+    }
 
     phased(phased&&) = delete;
 
@@ -1088,9 +1147,43 @@ namespace frames::typestate
       return carried_;
     }
 
-    auto receiver() noexcept -> Rcvr&
+    // The operation's receiver: a reference to it, or if it isn't stored, a
+    // receiver equal to it.
+    auto receiver() noexcept -> std::conditional_t<inlines_receiver, Rcvr, Rcvr&>
     {
-      return rcvr_;
+      if constexpr (inlines_receiver)
+      {
+        return Rcvr::make_receiver_for(op_of_phased(this));
+      }
+      else
+      {
+        return rcvr_;
+      }
+    }
+
+    template <class Phase>
+    static auto op_of_phase(Phase* phase) noexcept -> Op*
+    {
+      static_assert(index_of<Phase> != none, "not one of this operation's phases");
+      return op_of_phased(
+        detail::before<phased>(phase, offsetof(phased, storage_) + offset_of<Phase>));
+    }
+
+    template <class Phase, class Child>
+    static auto op_of(Child* child) noexcept -> Op*
+    {
+      static_assert(std::is_same_v<Child, decltype(Phase::child)>,
+                    "a receiver can only be rebuilt from the operation it was connected to");
+      return op_of_phase(detail::before<Phase>(child, offsetof(Phase, child)));
+    }
+
+    template <class Child, class Slot = slot_t>
+    static auto op_of_slot(Child* child) noexcept -> Op*
+    {
+      static_assert(std::is_same_v<Child, decltype(Slot::child)>,
+                    "a receiver can only be rebuilt from the operation it was connected to");
+      return op_of_phased(
+        detail::before<phased>(child, offsetof(phased, slot_) + offsetof(Slot, child)));
     }
 
     // Phase, while it's live: for its children's environments and its
@@ -1146,7 +1239,7 @@ namespace frames::typestate
     // Called from the operation's constructor body rather than from this
     // constructor, so that the first phase's children, which find their
     // senders through the operation, see a fully constructed phased.
-    template <class Phase = First, class Op, class... Incoming>
+    template <class Phase = First, class... Incoming>
     void on_connect([[maybe_unused]] Op* op, [[maybe_unused]] Incoming&... incoming)
     {
       static_assert(check_entry<Phase>());
@@ -1186,7 +1279,7 @@ namespace frames::typestate
       }
       else
       {
-        return (rcvr_.bound_sender().*M);
+        return (receiver().bound_sender().*M);
       }
     }
 
@@ -1195,7 +1288,7 @@ namespace frames::typestate
     {
       if constexpr (!split)
       {
-        return typestate::bind(rcvr_.bound_sender().*M, static_cast<R&&>(rcvr));
+        return typestate::bind(receiver().bound_sender().*M, static_cast<R&&>(rcvr));
       }
       else if constexpr (connected_on_entry<M>)
       {
@@ -1294,19 +1387,17 @@ namespace frames::typestate
     template <class Phase, class Tag, class... As>
     void finish(Tag, As&&... as) noexcept
     {
-      complete<Phase, false>(
-        [this](auto&&... rs)
-        { Tag()(static_cast<Rcvr&&>(rcvr_), static_cast<decltype(rs)&&>(rs)...); },
-        static_cast<As&&>(as)...);
+      complete<Phase, false>([this](auto&&... rs)
+                             { Tag()(take_receiver(), static_cast<decltype(rs)&&>(rs)...); },
+                             static_cast<As&&>(as)...);
     }
 
     template <class Phase, class Tag, class... As>
     void finish_copies(Tag, As const &... as) noexcept
     {
-      complete<Phase, true>(
-        [this](auto&&... cs)
-        { Tag()(static_cast<Rcvr&&>(rcvr_), static_cast<decltype(cs)&&>(cs)...); },
-        as...);
+      complete<Phase, true>([this](auto&&... cs)
+                            { Tag()(take_receiver(), static_cast<decltype(cs)&&>(cs)...); },
+                            as...);
     }
 
     template <class Phase, class Fn, class... As>
@@ -1322,25 +1413,35 @@ namespace frames::typestate
       requires has_slot
     void finish_from_slot(Tag, As&&... as) noexcept
     {
-      complete<Phase, true>(
-        [this](auto&&... cs)
-        { Tag()(static_cast<Rcvr&&>(rcvr_), static_cast<decltype(cs)&&>(cs)...); },
-        static_cast<As&&>(as)...);
+      complete<Phase, true>([this](auto&&... cs)
+                            { Tag()(take_receiver(), static_cast<decltype(cs)&&>(cs)...); },
+                            static_cast<As&&>(as)...);
     }
 
    private:
+    static auto op_of_phased(phased* self) noexcept -> Op*
+    {
+      return detail::before<Op>(self, offsetof(Op, phases_));
+    }
+
+    // The receiver, to complete it.
+    auto take_receiver() noexcept -> std::conditional_t<inlines_receiver, Rcvr, Rcvr&&>
+    {
+      return static_cast<Rcvr&&>(receiver());
+    }
+
     template <class Call>
     void complete_with(Call call)
     {
       if constexpr (std::is_void_v<decltype(call())>)
       {
         call();
-        ex::set_value(static_cast<Rcvr&&>(rcvr_));
+        ex::set_value(take_receiver());
       }
       else
       {
         std::decay_t<decltype(call())> result = call();
-        ex::set_value(static_cast<Rcvr&&>(rcvr_), std::move(result));
+        ex::set_value(take_receiver(), std::move(result));
       }
     }
 
@@ -1451,7 +1552,8 @@ namespace frames::typestate
         static_assert(std::is_nothrow_constructible_v<active_t<Phase>, Phase&, env_t const &>,
                       "what a phase holds while it runs is entered without throwing");
         active_.unpoison(sizeof(active_t<Phase>));
-        ::new (static_cast<void*>(active_.bytes)) active_t<Phase>(get<Phase>(), ex::get_env(rcvr_));
+        ::new (static_cast<void*>(active_.bytes))
+          active_t<Phase>(get<Phase>(), ex::get_env(receiver()));
       }
     }
 
@@ -1622,7 +1724,7 @@ namespace frames::typestate
     void fail() noexcept
     {
       end_slot();
-      ex::set_error(static_cast<Rcvr&&>(rcvr_), std::current_exception());
+      ex::set_error(take_receiver(), std::current_exception());
     }
 
     static constexpr bool any_receive = (receives<Rest> || ...);
@@ -1667,7 +1769,8 @@ namespace frames::typestate
                          detail::no_slot_region>;
     using slot_flag_t = std::conditional_t<has_slot, bool, detail::no_slot_flag>;
 
-    Rcvr rcvr_;
+    STDEXEC_ATTRIBUTE(no_unique_address)
+    std::conditional_t<inlines_receiver, detail::no_receiver, Rcvr> rcvr_;
     STDEXEC_ATTRIBUTE(no_unique_address) Carried carried_;
     STDEXEC_ATTRIBUTE(no_unique_address) parts_storage_t parts_;
     STDEXEC_ATTRIBUTE(no_unique_address) live_t live_ { none_or_empty() };
@@ -1691,9 +1794,10 @@ namespace frames::typestate
     }
   };
 
-  // phased<Rcvr, Parts, Carried, First, Next<Ts...>...>, one Next per
+  // phased<Op, Rcvr, Parts, Carried, First, Next<Ts...>...>, one Next per
   // type_list<Ts...>.
-  template <class Rcvr,
+  template <class Op,
+            class Rcvr,
             class Parts,
             class Carried,
             class First,
@@ -1701,13 +1805,14 @@ namespace frames::typestate
             class Lists>
   struct phased_with;
 
-  template <class Rcvr,
+  template <class Op,
+            class Rcvr,
             class Parts,
             class Carried,
             class First,
             template <class...> class Next,
             class... Lists>
-  struct phased_with<Rcvr, Parts, Carried, First, Next, detail::type_list<Lists...>>
+  struct phased_with<Op, Rcvr, Parts, Carried, First, Next, detail::type_list<Lists...>>
   {
     template <class List>
     struct apply;
@@ -1718,7 +1823,7 @@ namespace frames::typestate
       using type = Next<Ts...>;
     };
 
-    using type = phased<Rcvr, Parts, Carried, First, typename apply<Lists>::type...>;
+    using type = phased<Op, Rcvr, Parts, Carried, First, typename apply<Lists>::type...>;
   };
 
   // Env, with Query answered by a value of its own instead: what a phase
@@ -1864,6 +1969,14 @@ namespace frames::typestate
   {
     using receiver_concept = ex::receiver_t;
 
+    template <class ChildOp>
+    static auto make_receiver_for(ChildOp* child) noexcept -> phase_receiver
+    {
+      return {Op::from_child(Tag(), child)};
+    }
+
+    auto operator==(phase_receiver const &) const noexcept -> bool = default;
+
     template <class... As>
     void set_value(As&&... as) && noexcept
     {
@@ -1911,45 +2024,53 @@ namespace frames::typestate
   };
 
   // The receiver the root binds its sender with: the caller's receiver, plus
-  // where the stored sender is. It's the only pointer to a sender in the
-  // tree; every bound operation below finds its own sender through its
-  // receiver. Sndr is const if the root binds it without consuming.
-  template <class Sndr, class Rcvr>
+  // where the stored sender is. Every bound operation below finds its own
+  // sender through its receiver, and rebuilds that receiver from its own
+  // address, so the tree holds no pointer to a sender. Sndr is const if the
+  // root binds it without consuming.
+  template <class Root, class Sndr, class Rcvr>
   struct root_receiver
   {
     using receiver_concept = ex::receiver_t;
 
+    template <class ChildOp>
+    static auto make_receiver_for(ChildOp* child) noexcept -> root_receiver
+    {
+      return {Root::from_child(child)};
+    }
+
+    auto operator==(root_receiver const &) const noexcept -> bool = default;
+
     template <class... As>
     void set_value(As&&... as) && noexcept
     {
-      ex::set_value(static_cast<Rcvr&&>(rcvr), static_cast<As&&>(as)...);
+      ex::set_value(root->take_receiver(), static_cast<As&&>(as)...);
     }
 
     template <class E>
     void set_error(E&& e) && noexcept
     {
-      ex::set_error(static_cast<Rcvr&&>(rcvr), static_cast<E&&>(e));
+      ex::set_error(root->take_receiver(), static_cast<E&&>(e));
     }
 
     void set_stopped() && noexcept
     {
-      ex::set_stopped(static_cast<Rcvr&&>(rcvr));
+      ex::set_stopped(root->take_receiver());
     }
 
     [[nodiscard]]
     auto get_env() const noexcept -> ex::env_of_t<Rcvr>
     {
-      return ex::get_env(rcvr);
+      return ex::get_env(root->receiver());
     }
 
     [[nodiscard]]
     auto bound_sender() const noexcept -> Sndr&
     {
-      return *sndr;
+      return root->stored;
     }
 
-    STDEXEC_ATTRIBUTE(no_unique_address) Rcvr rcvr;
-    Sndr* sndr;
+    Root* root;
   };
 
   // What every typestate sender's connect returns under stored_sender: the
@@ -1962,13 +2083,41 @@ namespace frames::typestate
   template <class Sndr, class Rcvr, bool Const = false>
   struct root
   {
-    using rcvr_t = root_receiver<maybe_const<Const, Sndr>, Rcvr>;
+    using rcvr_t = root_receiver<root, maybe_const<Const, Sndr>, Rcvr>;
+    using op_t   = decltype(std::declval<maybe_const<Const, Sndr>&>().bind(std::declval<rcvr_t>()));
+
+    static constexpr bool inlines_receiver = ex::inlinable_receiver<Rcvr, root>;
 
     template <class S>
     root(S&& sndr, Rcvr rcvr)
-      : stored(static_cast<S&&>(sndr))
-      , op(stored_ref().bind(rcvr_t{static_cast<Rcvr&&>(rcvr), &stored_ref()}))
+      : rcvr_(detail::store_receiver<inlines_receiver>(rcvr))
+      , stored(static_cast<S&&>(sndr))
+      , op(stored_ref().bind(rcvr_t{this}))
     {}
+
+    root(root&&) = delete;
+
+    static auto from_child(op_t* op) noexcept -> root*
+    {
+      return detail::before<root>(op, offsetof(root, op));
+    }
+
+    auto receiver() noexcept -> std::conditional_t<inlines_receiver, Rcvr, Rcvr&>
+    {
+      if constexpr (inlines_receiver)
+      {
+        return Rcvr::make_receiver_for(this);
+      }
+      else
+      {
+        return rcvr_;
+      }
+    }
+
+    auto take_receiver() noexcept -> std::conditional_t<inlines_receiver, Rcvr, Rcvr&&>
+    {
+      return static_cast<Rcvr&&>(receiver());
+    }
 
     void start() & noexcept
     {
@@ -1980,8 +2129,10 @@ namespace frames::typestate
       return stored;
     }
 
-    Sndr                                                                             stored;
-    decltype(std::declval<maybe_const<Const, Sndr>&>().bind(std::declval<rcvr_t>())) op;
+    STDEXEC_ATTRIBUTE(no_unique_address)
+    std::conditional_t<inlines_receiver, detail::no_receiver, Rcvr> rcvr_;
+    Sndr                                                            stored;
+    op_t                                                            op;
   };
 
   // What a phase-based sender's connect returns: under stored_sender, a root
@@ -2081,3 +2232,7 @@ namespace frames::typestate
     return ex::write_env(static_cast<Sndr&&>(sndr), policies_env<P>());
   }
 }  // namespace frames::typestate
+
+#if defined(__GNUC__)
+#  pragma GCC diagnostic pop
+#endif

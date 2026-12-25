@@ -7,10 +7,10 @@ and `associate` with operation states that hold one *phase* at a time, written a
 `typestate.hpp`. The aim is a standard way of expressing an operation's
 states and transitions, so that lifetimes are correct by construction, at no
 cost relative to the established approach. The machinery is where the
-complexity lives, in about 1950 lines; each algorithm takes 100 to 150,
-about a quarter of them completion signatures, except `when_all`, whose 375
+complexity lives, in about 2200 lines; each algorithm takes 100 to 170,
+about a quarter of them completion signatures, except `when_all`, whose 450
 include about 120 working out its completion signatures and the types it
-stores, and `finally`, whose 290 include about 100 working out its
+stores, and `finally`, whose 260 include about 100 working out its
 completion signatures, the completions it keeps and its final sender's
 environment.
 
@@ -229,47 +229,54 @@ which requires every sender but the last to send no values, so `s` is
                               stdexec          eager          forward        eager+start      eager+split
                            -------------   -------------   -------------   -------------   -------------
                            bytes   moves   bytes   moves   bytes   moves   bytes   moves   bytes   moves
-let_value(just(v), fn)       560   2 (0)     568   3 (0)     568   2 (0)     568   3 (0)     536   3 (0)
-  ... overlapped_layout                      568   4 (0)     568   3 (0)     560   4 (0)     280   4 (0)
-  ... scoped_layout                          568   3 (0)     568   2 (0)     560   3 (0)     536   3 (0)
-sequence(s, just(v))         568   2 (0)     568   3 (0)     568   1 (0)     552   3 (0)     552   4 (0)
-then(just(v), fn)             24   3 (0)      40   5 (0)      40   3 (0)      32   5 (0)      24   5 (0)
-when_all of two just(v)     1088   6 (0)    1088   8 (0)    1088   4 (0)    1080   8 (0)    1080   8 (0)
-finally(just(v), just())*    584   2 (0)     568   4 (0)     568   2 (0)     568   4 (0)     552   4 (0)
-  ... overlapped_layout                      560   5 (0)     560   3 (0)     560   5 (0)     296   5 (0)
+let_value(just(v), fn)*      560   2 (0)     518   3 (0)     518   2 (0)     516   3 (0)     516   3 (0)
+  ... overlapped_layout                      517   4 (0)     517   3 (0)     515   4 (0)     259   4 (0)
+  ... scoped_layout                          517   3 (0)     517   2 (0)     515   3 (0)     515   3 (0)
+sequence(s, just(v))         568   2 (0)     517   3 (0)     517   1 (0)     514   3 (0)     517   4 (0)
+then(just(v), fn)             24   3 (0)      12   5 (0)      12   3 (0)      12   5 (0)      12   5 (0)
+when_all of two just(v)     1088   6 (0)    1048   8 (0)    1048   4 (0)    1040   8 (0)    1048   8 (0)
+finally(just(v), just())*    584   2 (0)     536   4 (0)     536   2 (0)     536   4 (0)     528   4 (0)
+  ... overlapped_layout                      536   5 (0)     536   3 (0)     536   5 (0)     272   5 (0)
 
-* with libc++, finally takes 560 bytes under eager+split
+* with libc++, let_value takes 528, 528, 524 and 524 bytes and finally 544,
+  544, 544 and 536; their other layouts and sequence's eager+split differ
+  by 3 bytes or fewer
 ```
 
 Under `stored_sender`, binding makes values move once, into the root, and
 then be used in place. `forward_results` comes out at or below stdexec in every
-row but the two with `overlapped_layout`, whose extra move buys no bytes
-here (see below). `eager_teardown` pays one more move per algorithm that
-tears down, which puts it above stdexec in every row.
-The cost of binding is in bytes: the stored sender keeps every level's data
+row but the two with `overlapped_layout`, whose extra move buys next to no
+bytes here (see below). `eager_teardown` pays one more move per algorithm
+that tears down, which puts it above stdexec in every row. The cost of binding is in bytes: the stored sender keeps every level's data
 for the whole operation, so nothing a later phase could reuse is moved out
-of it. That's why `overlapped_layout` saves nothing there: `just`'s value
-stays in the stored sender rather than in the first phase. A bound operation
-doesn't store a pointer to its sender either: it asks its receiver
+of it. That's why `overlapped_layout` saves next to nothing there: `just`'s value
+stays in the stored sender rather than in the first phase.
+
+A bound operation stores no pointer to its sender: it asks its receiver
 (`bound_sender()`), whose type names the part of the parent's sender the
-child is made from, and the root's receiver points at the stored sender. So
-the tree holds one pointer to a sender in all, at the root. That pointer,
-and under `connect_entry` the byte recording the live phase (an operation
-destroyed before it starts still holds its first phase), are what separate
-`then(just(1), fn)` from stdexec's 24 bytes. The price is a walk up the
-receivers on each access to a sender's data. Receivers that are rebuilt from
-the child's address instead of stored (P3425, worded for C++26 by P3986 as
-`inlinable_receiver`) would turn that walk into constant offsets, and remove
-the receivers' own pointers too.
+child is made from, and the root's receiver knows the stored sender. Nor
+does it store that receiver, since it can be rebuilt from the operation's own
+address (P3425, worded for C++26 by P3986 as `inlinable_receiver`): a
+phase's receiver is where the operation is, less where the phase and its
+child are within it. So under either Data policy the tree holds no pointers
+between its own operations, and the walk up the receivers to a sender's data
+or to the caller's receiver is a constant offset rather than a load per
+level. An operation still stores a receiver it can't rebuild: the caller's,
+at the root, or that of a stdexec algorithm it's a child of; and a stdexec
+sender's operation still stores the one it's given.
+
+Only the algorithm knows which child completes through which receiver, so
+each names, for each of its tags, the operation that holds a child
+(`from_child`). `phased` asserts that the receiver it rebuilds equals the one
+it was connected with, and rebuilding one from an operation of another type
+doesn't compile.
 
 `when_all` keeps its children's values in its phase until the last child
 completes, as stdexec's does, and moves them less often under
 `forward_results`. Like stdexec's, it keeps no room for errors its children
 can't send, nor for an exception when keeping their values can't throw, and
 when no child can fail it has no stop source of its own: its children see
-its receiver's environment. What's left is the root's pointer (8 bytes)
-and, under `connect_entry`, the bytes recording `when_all`'s and each
-`just`'s live phase (8).
+its receiver's environment.
 
 `finally` treats its final sender like a destructor. It connects it with
 its initial sender, just before it, as `exec::finally` does: in `connect`,
@@ -298,7 +305,7 @@ sender's completion scheduler when it has exactly one kind of completion,
 built with stdexec's own helper. Both children's operations are alive at
 once, so the final sender's operation can't reuse the initial sender's
 bytes, even under `overlapped_layout`; under `stored_sender`, `finally`
-still comes out 16 bytes smaller than `exec::finally`, and under
+still comes out 48 bytes smaller than `exec::finally`, and under
 `forward_results` moves as little.
 
 `associate` is the C++26 algorithm whose lifetimes fit phases least
@@ -334,8 +341,7 @@ operation and the association, before it completes.
 
 `split_sender` trades the other way. Each operation moves in the data it
 uses, so a value moves once per level rather than once in all, but the data
-lives where its phase does: `overlapped_layout` saves bytes again, and
-`then(just(1), fn)` matches stdexec's 24.
+lives where its phase does, so `overlapped_layout` saves bytes again.
 
 `eager_teardown` costs one move of the results per algorithm that tears
 down. `overlapped_layout` trades a move for bytes where the received values
