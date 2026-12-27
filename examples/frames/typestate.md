@@ -299,12 +299,14 @@ at the root, or that of a stdexec algorithm it's a child of; and a stdexec
 sender's operation still stores the one it's given.
 
 For the same reason guaranteed elision matters here: an operation must be
-constructed where it stays. GCC 13 and 14 return a trivially destructible
-class through a temporary when optimizing, if its copy and move constructors
-are only implicitly deleted. So every operation deletes its move constructor
-itself, and only operations within other phase-based operations are trivially
-destructible: one that somebody else's class holds has a destructor, so that
-class isn't trivially destructible either and doesn't need to know.
+constructed where it stays, and the compiler must know that. GCC (9 to 17, at
+least) doesn't, for a trivially destructible class whose copy and move
+constructors are only implicitly deleted: when a function returns one, GCC
+assumes that nothing else can point to it, and can miss a write made through a
+receiver. So every operation deletes its move constructor itself, and only
+operations within other phase-based operations are trivially destructible:
+one that somebody else's class holds has a destructor, so that class isn't
+trivially destructible either and doesn't need to know.
 
 Only the algorithm knows which child completes through which receiver, so
 each names, for each of its tags, the operation that holds a child
