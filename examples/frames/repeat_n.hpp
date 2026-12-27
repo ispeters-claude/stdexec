@@ -67,6 +67,8 @@ namespace frames::typestate
 
       struct iteration
       {
+        using reentered = void;
+
         explicit iteration(opstate* op)
           : child(typestate::bind(op->child_sender(), rcvr_t{op}))
         {}
@@ -84,9 +86,7 @@ namespace frames::typestate
       template <class... Incoming>
       opstate(std::size_t count, Rcvr rcvr, Incoming&... incoming)
         : phases_(static_cast<Rcvr&&>(rcvr), carried{count}, incoming...)
-      {
-        phases_.on_connect(this, incoming...);
-      }
+      {}
 
       auto child_sender() noexcept -> Sndr const &
       {

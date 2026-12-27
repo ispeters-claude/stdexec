@@ -29,8 +29,8 @@ environment.
   completes through. Its type names the phase, so each completion handler
   knows statically what the storage holds. `let_value` has one possible
   second phase per value signature of its child, each with its own receiver
-  type. `phased` also keeps one byte naming the live phase, for its
-  destructor and exception paths.
+  type. Where that isn't enough, `phased` keeps one byte naming the live
+  phase (see "the byte recording the live phase" below).
 - **A phase's children may see an environment of their own**, built from
   what the phase holds. `phase_receiver`'s last parameter names its type, and
   the operation's `env(Tag)` builds it, from `live<Phase>()`; otherwise a
@@ -181,7 +181,7 @@ under `connect_entry`, being connected holds the first phase, entered but
 not started, and under `forward_results`, being completed holds the phase
 the operation completed from; under the other two, they hold nothing.
 The phase entered first is the first phase unless the operation says
-otherwise (`on_connect<Phase>` and `begin<Phase>`), for an operation whose
+otherwise (`enter_on_connect` and `begin<Phase>`), for an operation whose
 first step depends on what it learns at `connect`: `associate`, refused by
 its scope, enters a phase with no child that completes with
 `set_stopped()`, as `just`'s completes with its values. `phased` enters the
@@ -191,8 +191,12 @@ state won't hold it. Each exception path knows statically
 which phase, if any, is live, so the byte recording the live phase serves
 only the destructor, and only when one of the two states holds a phase, or
 `visit_live`, when there's a slot. With `eager_teardown` and `start_entry`
-together and no slot, neither is needed, so `phased` has no such byte at all and its destructor destroys only the receiver and the
-carried region. Under `stored_sender`, the root's destructor destroys the
+together and no slot, neither is needed, so `phased` has no such byte at
+all and its destructor destroys only the receiver and the carried region.
+Nor does it when both states hold the phase and there's only ever one, as
+for `then` under `connect_entry` with `forward_results`: the phase is
+entered by `phased`'s constructor, so the operation exists only if the
+phase does, and ends with it. Under `stored_sender`, the root's destructor destroys the
 stored sender as well, which is every level's carried data at once.
 
 | Section of `typestate_demo.cpp` | Shows |
@@ -229,12 +233,12 @@ which requires every sender but the last to send no values, so `s` is
                               stdexec          eager          forward        eager+start      eager+split
                            -------------   -------------   -------------   -------------   -------------
                            bytes   moves   bytes   moves   bytes   moves   bytes   moves   bytes   moves
-let_value(just(v), fn)*      560   2 (0)     518   3 (0)     518   2 (0)     516   3 (0)     516   3 (0)
-  ... overlapped_layout                      517   4 (0)     517   3 (0)     515   4 (0)     259   4 (0)
-  ... scoped_layout                          517   3 (0)     517   2 (0)     515   3 (0)     515   3 (0)
-sequence(s, just(v))         568   2 (0)     517   3 (0)     517   1 (0)     514   3 (0)     517   4 (0)
+let_value(just(v), fn)*      560   2 (0)     518   3 (0)     517   2 (0)     516   3 (0)     516   3 (0)
+  ... overlapped_layout                      517   4 (0)     516   3 (0)     515   4 (0)     259   4 (0)
+  ... scoped_layout                          517   3 (0)     516   2 (0)     515   3 (0)     515   3 (0)
+sequence(s, just(v))         568   2 (0)     517   3 (0)     515   1 (0)     514   3 (0)     517   4 (0)
 then(just(v), fn)             24   3 (0)      12   5 (0)      12   3 (0)      12   5 (0)      12   5 (0)
-when_all of two just(v)     1088   6 (0)    1048   8 (0)    1048   4 (0)    1040   8 (0)    1048   8 (0)
+when_all of two just(v)     1088   6 (0)    1048   8 (0)    1040   4 (0)    1040   8 (0)    1048   8 (0)
 finally(just(v), just())*    584   2 (0)     536   4 (0)     536   2 (0)     536   4 (0)     528   4 (0)
   ... overlapped_layout                      536   5 (0)     536   3 (0)     536   5 (0)     272   5 (0)
 

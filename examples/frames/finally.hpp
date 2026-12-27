@@ -166,9 +166,7 @@ namespace frames::typestate
       template <class... Incoming>
       opstate(env2_t env2, Rcvr&& rcvr, Incoming&... incoming)
         : phases_(static_cast<Rcvr&&>(rcvr), static_cast<env2_t&&>(env2), incoming...)
-      {
-        phases_.on_connect(this, incoming...);
-      }
+      {}
 
       template <class Child>
       static auto from_child(running_tag, Child* child) noexcept -> opstate*

@@ -731,13 +731,19 @@ namespace frames::typestate
   //
   // Algorithms never construct or destroy phases themselves. They call:
   //
-  //   on_connect<Phase = First>(op, incoming...)
-  //       from the operation's constructor: under connect_entry, enters
-  //       Phase, constructed from op, and from the incoming sender too if
-  //       the phase connects a part (below); under start_entry, does
-  //       nothing. An operation whose first step depends on what it learns
-  //       at connect enters another of its phases first (associate, refused
-  //       by its scope, enters one that has no child).
+  //   the constructor, phased(rcvr, carried, incoming...)
+  //       under connect_entry, enters First once everything else is set up,
+  //       constructed from the operation, and from the incoming sender too
+  //       if the phase connects a part (below). If that throws, no operation
+  //       was made, so its destructor needn't consider it. An operation
+  //       whose first step depends on what it learns at connect defines
+  //       enter_on_connect(incoming...), which the constructor calls
+  //       instead.
+  //
+  //   on_connect<Phase>(incoming...)
+  //       from enter_on_connect: enters Phase under connect_entry, and does
+  //       nothing under start_entry (associate, refused by its scope, enters
+  //       a phase that has no child).
   //
   //   part<M>()
   //       the part of the operation's sender that M points to.
@@ -754,7 +760,7 @@ namespace frames::typestate
   //   begin<Phase = First>(then, args...)
   //       from start: under start_entry, enters Phase, constructed from
   //       args...; then calls then(Phase&), e.g. start_child. Under
-  //       connect_entry Phase was entered by on_connect<Phase> and args...
+  //       connect_entry Phase was entered by the constructor and args...
   //       are ignored.
   //
   //   transition<From, To>(prepare, extra...)
@@ -841,8 +847,13 @@ namespace frames::typestate
   // gets is copied out of that phase before it ends. When neither state
   // holds a phase (eager_teardown with start_entry) and there's no slot
   // (below), phased keeps no record of the live phase and its destructor
-  // destroys only the receiver and the carried region. Otherwise one byte
-  // records the live phase, for the destructor and for visit_live.
+  // destroys only the receiver and the carried region. When both hold it and
+  // the operation only ever has the one phase (connect_entry with
+  // forward_results), that phase is live for as long as the operation, and
+  // there's nothing to record either; a lone phase that transitions to
+  // itself says so by defining `reentered`, since entering it again may
+  // throw and leave none. Otherwise one byte records the live phase, for the
+  // destructor and for visit_live.
   //
   // A phase may receive values from the phase before it, built from that
   // phase's results while it's still alive, since they may refer into it:
@@ -949,9 +960,15 @@ namespace frames::typestate
     // What the connected and completed states hold (see above).
     static constexpr bool connected_holds_phase = std::is_same_v<Entry, connect_entry>;
     static constexpr bool completed_holds_phase = std::is_same_v<Ending, forward_results>;
+    static constexpr bool slotted = !std::is_void_v<typename detail::slot_of<First>::type>;
+    // Whether First is live from when the constructor returns until the
+    // destructor runs.
+    static constexpr bool always_live = connected_holds_phase && completed_holds_phase
+                                     && sizeof...(Rest) == 0 && !slotted
+                                     && !requires { typename First::reentered; };
     // A slot's child may complete whichever phase is live (see visit_live).
-    static constexpr bool track_live = connected_holds_phase || completed_holds_phase
-                                    || !std::is_void_v<typename detail::slot_of<First>::type>;
+    static constexpr bool track_live = !always_live
+                                    && (connected_holds_phase || completed_holds_phase || slotted);
     static constexpr bool overlapped       = std::is_same_v<Layout, overlapped_layout>;
     static constexpr bool scoped           = std::is_same_v<Layout, scoped_layout>;
     static constexpr bool carried_received = !overlapped && !scoped;
@@ -1134,6 +1151,18 @@ namespace frames::typestate
         // Whatever holds the operation must have it where from_child says.
         STDEXEC_ASSERT(receiver() == rcvr);
       }
+      // Reached through this, not through the operation's own idea of where
+      // it is: nothing else may lead to an object under construction.
+      [[maybe_unused]]
+      Op* op = op_of_phased(this);
+      if constexpr (requires { op->enter_on_connect(incoming...); })
+      {
+        op->enter_on_connect(incoming...);
+      }
+      else
+      {
+        on_connect<First>(incoming...);
+      }
     }
 
     phased(phased&&) = delete;
@@ -1143,6 +1172,10 @@ namespace frames::typestate
       if constexpr (track_live)
       {
         destroy_live();
+      }
+      else if constexpr (always_live)
+      {
+        leave<First>();
       }
       end_slot();
     }
@@ -1241,15 +1274,16 @@ namespace frames::typestate
       }
     }
 
-    // Called from the operation's constructor body rather than from this
-    // constructor, so that the first phase's children, which find their
-    // senders through the operation, see a fully constructed phased.
-    template <class Phase = First, class... Incoming>
-    void on_connect([[maybe_unused]] Op* op, [[maybe_unused]] Incoming&... incoming)
+    // Called from the constructor's body, once every member is initialized:
+    // the first phase's children find their senders through the operation. If
+    // this throws, the destructor won't run, so end what was entered.
+    template <class Phase, class... Incoming>
+    void on_connect([[maybe_unused]] Incoming&... incoming)
     {
       static_assert(check_entry<Phase>());
       if constexpr (connected_holds_phase)
       {
+        Op* op = op_of_phased(this);
         if constexpr (requires { slot_t::connects; })
         {
           enter_slot(op, incoming...);
@@ -1258,13 +1292,21 @@ namespace frames::typestate
         {
           enter_slot(op);
         }
-        if constexpr (requires { Phase::connects; })
+        STDEXEC_TRY
         {
-          enter<Phase>(op, incoming...);
+          if constexpr (requires { Phase::connects; })
+          {
+            enter<Phase>(op, incoming...);
+          }
+          else
+          {
+            enter<Phase>(op);
+          }
         }
-        else
+        STDEXEC_CATCH_ALL
         {
-          enter<Phase>(op);
+          end_slot();
+          STDEXEC_THROW();
         }
       }
     }
@@ -1336,6 +1378,7 @@ namespace frames::typestate
     template <class From, class To, class Prepare, class... Extra>
     void transition(Prepare prepare, Extra... extra) noexcept
     {
+      static_assert(!always_live, "a phase that transitions to itself must define `reentered`");
       static_assert(!(scoped && receives<From> && receives<To>),
                     "under scoped_layout, consecutive phases can't both receive values");
       deactivate<From>();

@@ -98,9 +98,7 @@ namespace frames::typestate
       template <class... Incoming>
       explicit opstate(Rcvr rcvr, Incoming&... incoming)
         : phases_(static_cast<Rcvr&&>(rcvr), nothing(), incoming...)
-      {
-        phases_.on_connect(this, incoming...);
-      }
+      {}
 
       template <class Child>
       static auto from_child(running_tag, Child* child) noexcept -> opstate*

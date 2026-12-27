@@ -268,14 +268,18 @@ namespace frames::typestate
       template <class... Incoming>
       opstate(Assoc assoc, Rcvr&& rcvr, Incoming&... incoming)
         : phases_(static_cast<Rcvr&&>(rcvr), static_cast<Assoc&&>(assoc), incoming...)
+      {}
+
+      template <class... Incoming>
+      void enter_on_connect(Incoming&... incoming)
       {
         if (runs_from_connect(incoming...))
         {
-          phases_.template on_connect<running>(this, incoming...);
+          phases_.template on_connect<running>(incoming...);
         }
         else
         {
-          phases_.template on_connect<refused>(this);
+          phases_.template on_connect<refused>();
         }
       }
 
