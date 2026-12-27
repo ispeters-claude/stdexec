@@ -71,7 +71,8 @@
 #endif
 
 // Rebuilding a receiver from where its operation is takes offsetof, which
-// GCC and Clang support for these types, though not every compiler has to.
+// GCC and Clang support for these types, though not every compiler has to,
+// and stepping outward from a member (see detail::before).
 #if defined(__GNUC__)
 #  pragma GCC diagnostic push
 #  pragma GCC diagnostic ignored "-Winvalid-offsetof"
@@ -445,11 +446,15 @@ namespace frames::typestate
       alignas(Align) std::byte bytes[Size];
     };
 
-    // The To that holds what's at member, offset bytes into it.
+    // The To that holds what's at member, offset bytes into it. The standard
+    // doesn't define walking outward like this, whatever offsetof says, and
+    // GCC (13 and 14, at least) can lose a write made through the result when
+    // the To was returned by a function that isn't inlined; launder hides
+    // where the pointer came from.
     template <class To, class Member>
     auto before(Member* member, std::size_t offset) noexcept -> To*
     {
-      return reinterpret_cast<To*>(reinterpret_cast<std::byte*>(member) - offset);
+      return std::launder(reinterpret_cast<To*>(reinterpret_cast<std::byte*>(member) - offset));
     }
 
     // Distinct empty types: two empty members of one type can't share an
