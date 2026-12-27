@@ -291,6 +291,8 @@ namespace frames::typestate
           detail::before<running>(children, offsetof(running, children)));
       }
 
+      opstate(opstate&&) = delete;  // see phased
+
       void start() & noexcept
       {
         phases_.begin([](running& phase) noexcept

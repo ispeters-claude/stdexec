@@ -88,6 +88,8 @@ namespace frames::typestate
         return phased_t::template op_of<running>(child);
       }
 
+      opstate(opstate&&) = delete;  // see phased
+
       void start() & noexcept
       {
         phases_.begin(start_child, this);

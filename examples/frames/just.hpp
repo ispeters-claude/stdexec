@@ -53,6 +53,8 @@ namespace frames::typestate
         : phases_(static_cast<Rcvr &&>(rcvr), nothing(), incoming...)
       {}
 
+      opstate(opstate &&) = delete;  // see phased
+
       void start() & noexcept
       {
         phases_.begin(

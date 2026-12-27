@@ -180,6 +180,8 @@ namespace frames::typestate
         return phased_t::op_of_slot(child);
       }
 
+      opstate(opstate&&) = delete;  // see phased
+
       void start() & noexcept
       {
         phases_.begin(start_child, this);

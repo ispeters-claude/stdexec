@@ -424,10 +424,12 @@ namespace frames::typestate
 
       guarded_bytes(guarded_bytes&&) = delete;
 
+#if FRAMES_ASAN
       ~guarded_bytes()
       {
         unpoison(Size);
       }
+#endif
 
       void poison([[maybe_unused]] std::size_t size) noexcept
       {
@@ -657,6 +659,11 @@ namespace frames::typestate
   template <bool Const, class T>
   using maybe_const = std::conditional_t<Const, T const, T>;
 
+  // Whether Rcvr is the receiver of an operation held by a phase or a root,
+  // rather than by something this header knows nothing about.
+  template <class Rcvr>
+  concept within_phases = requires { typename Rcvr::within_phases_t; };
+
   // Whether an operation made from a sender used as Self only reads the
   // sender: when it's bound without consuming (Self is const), or connected
   // as an lvalue, which copies it and reads the copy.
@@ -743,7 +750,8 @@ namespace frames::typestate
   //   on_connect<Phase>(incoming...)
   //       from enter_on_connect: enters Phase under connect_entry, and does
   //       nothing under start_entry (associate, refused by its scope, enters
-  //       a phase that has no child).
+  //       a phase that has no child). Nothing after it may throw: the phase
+  //       it entered would never end.
   //
   //   part<M>()
   //       the part of the operation's sender that M points to.
@@ -852,8 +860,13 @@ namespace frames::typestate
   // forward_results), that phase is live for as long as the operation, and
   // there's nothing to record either; a lone phase that transitions to
   // itself says so by defining `reentered`, since entering it again may
-  // throw and leave none. Otherwise one byte records the live phase, for the
-  // destructor and for visit_live.
+  // throw and leave none. Nor is there when no phase has anything to destroy,
+  // as is common under stored_sender, where the data is all in the root: the
+  // operation is then trivially destructible if everything else it holds is,
+  // and so in turn may be the phase that holds it. Otherwise one byte
+  // records the live phase, for the destructor and for visit_live.
+  // (Under AddressSanitizer the destructor has bytes to unpoison, so no
+  // operation is trivially destructible and more of them keep the byte.)
   //
   // A phase may receive values from the phase before it, built from that
   // phase's results while it's still alive, since they may refer into it:
@@ -914,6 +927,16 @@ namespace frames::typestate
   //
   // They compute addresses and read nothing, so child may still be under
   // construction.
+  //
+  // All of it relies on an operation being constructed where it stays, as
+  // guaranteed elision promises. GCC (13 and 14, at least) breaks that
+  // promise when optimizing, for a trivially destructible class whose copy
+  // and move constructors are only implicitly deleted: it returns one
+  // through a temporary. So every Op deletes its move constructor itself,
+  // rather than leave it to phases_, and only an operation within another's
+  // phases, or under a root, is trivially destructible: an operation
+  // somebody else holds has a destructor, so that its holder, who can't be
+  // expected to know this, isn't either.
 
   template <class Data, class Sndr, class Rcvr>
   struct part_child;
@@ -966,12 +989,35 @@ namespace frames::typestate
     static constexpr bool always_live = connected_holds_phase && completed_holds_phase
                                      && sizeof...(Rest) == 0 && !slotted
                                      && !requires { typename First::reentered; };
-    // A slot's child may complete whichever phase is live (see visit_live).
-    static constexpr bool track_live = !always_live
-                                    && (connected_holds_phase || completed_holds_phase || slotted);
     static constexpr bool overlapped       = std::is_same_v<Layout, overlapped_layout>;
     static constexpr bool scoped           = std::is_same_v<Layout, scoped_layout>;
     static constexpr bool carried_received = !overlapped && !scoped;
+
+    // Whether ending Phase, and the values it received if they end with it,
+    // does anything.
+    template <class Phase>
+    static consteval auto ends_trivially() -> bool
+    {
+      if constexpr (!std::is_trivially_destructible_v<Phase>)
+      {
+        return false;
+      }
+      else if constexpr (carried_received || !receives<Phase>)
+      {
+        return true;
+      }
+      else
+      {
+        return std::is_trivially_destructible_v<received_t<Phase>>;
+      }
+    }
+
+    // Whether the destructor may find a phase, or a slot, that it must end.
+    static constexpr bool destructor_ends_phase = (connected_holds_phase || completed_holds_phase)
+                                               && !(ends_trivially<First>() && ...
+                                                    && ends_trivially<Rest>());
+    // A slot's child may complete whichever phase is live (see visit_live).
+    static constexpr bool track_live = slotted || (destructor_ends_phase && !always_live);
 
     template <class Phase>
     static constexpr unsigned char index_of = detail::index_of<Phase, First, Rest...>();
@@ -1166,6 +1212,10 @@ namespace frames::typestate
     }
 
     phased(phased&&) = delete;
+
+    ~phased()
+      requires(!destructor_ends_phase && !slotted && within_phases<Rcvr>)
+    = default;
 
     ~phased()
     {
@@ -2016,6 +2066,7 @@ namespace frames::typestate
   struct phase_receiver
   {
     using receiver_concept = ex::receiver_t;
+    using within_phases_t  = void;
 
     template <class ChildOp>
     static auto make_receiver_for(ChildOp* child) noexcept -> phase_receiver
@@ -2080,6 +2131,7 @@ namespace frames::typestate
   struct root_receiver
   {
     using receiver_concept = ex::receiver_t;
+    using within_phases_t  = void;
 
     template <class ChildOp>
     static auto make_receiver_for(ChildOp* child) noexcept -> root_receiver
@@ -2144,6 +2196,13 @@ namespace frames::typestate
     {}
 
     root(root&&) = delete;
+
+    ~root()
+      requires within_phases<Rcvr>
+    = default;
+
+    // Not trivial, for the sake of whatever holds this (see phased).
+    ~root() {}
 
     static auto from_child(op_t* op) noexcept -> root*
     {

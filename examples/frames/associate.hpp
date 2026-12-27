@@ -289,6 +289,8 @@ namespace frames::typestate
         return phased_t::template op_of<running>(child);
       }
 
+      opstate(opstate&&) = delete;  // see phased
+
       void start() & noexcept
       {
         if (runs_from_start())

@@ -196,8 +196,11 @@ all and its destructor destroys only the receiver and the carried region.
 Nor does it when both states hold the phase and there's only ever one, as
 for `then` under `connect_entry` with `forward_results`: the phase is
 entered by `phased`'s constructor, so the operation exists only if the
-phase does, and ends with it. Under `stored_sender`, the root's destructor destroys the
-stored sender as well, which is every level's carried data at once.
+phase does, and ends with it. Nor when no phase has anything to destroy.
+That's common under `stored_sender`, since the data is in the root, and it
+composes: such an operation is trivially destructible (if it's within
+another's phases, see below), and so may be the phase that holds it. Under `stored_sender`, the root's destructor destroys
+the stored sender as well, which is every level's carried data at once.
 
 | Section of `typestate_demo.cpp` | Shows |
 |---|---|
@@ -233,18 +236,18 @@ which requires every sender but the last to send no values, so `s` is
                               stdexec          eager          forward        eager+start      eager+split
                            -------------   -------------   -------------   -------------   -------------
                            bytes   moves   bytes   moves   bytes   moves   bytes   moves   bytes   moves
-let_value(just(v), fn)*      560   2 (0)     518   3 (0)     517   2 (0)     516   3 (0)     516   3 (0)
-  ... overlapped_layout                      517   4 (0)     516   3 (0)     515   4 (0)     259   4 (0)
-  ... scoped_layout                          517   3 (0)     516   2 (0)     515   3 (0)     515   3 (0)
-sequence(s, just(v))         568   2 (0)     517   3 (0)     515   1 (0)     514   3 (0)     517   4 (0)
-then(just(v), fn)             24   3 (0)      12   5 (0)      12   3 (0)      12   5 (0)      12   5 (0)
-when_all of two just(v)     1088   6 (0)    1048   8 (0)    1040   4 (0)    1040   8 (0)    1048   8 (0)
+let_value(just(v), fn)*      560   2 (0)     516   3 (0)     516   2 (0)     516   3 (0)     514   3 (0)
+  ... overlapped_layout                      515   4 (0)     515   3 (0)     515   4 (0)     257   4 (0)
+  ... scoped_layout                          515   3 (0)     515   2 (0)     515   3 (0)     513   3 (0)
+sequence(s, just(v))         568   2 (0)     514   3 (0)     514   1 (0)     514   3 (0)     514   4 (0)
+then(just(v), fn)             24   3 (0)      12   5 (0)      12   3 (0)      12   5 (0)       8   5 (0)
+when_all of two just(v)     1088   6 (0)    1040   8 (0)    1040   4 (0)    1040   8 (0)    1040   8 (0)
 finally(just(v), just())*    584   2 (0)     536   4 (0)     536   2 (0)     536   4 (0)     528   4 (0)
   ... overlapped_layout                      536   5 (0)     536   3 (0)     536   5 (0)     272   5 (0)
 
-* with libc++, let_value takes 528, 528, 524 and 524 bytes and finally 544,
-  544, 544 and 536; their other layouts and sequence's eager+split differ
-  by 3 bytes or fewer
+* with libc++, let_value takes 524 bytes, and finally 544, or 536 under
+  eager+split; under eager+split, let_value's other layouts, sequence and
+  then take up to 4 bytes more, and when_all 8
 ```
 
 Under `stored_sender`, binding makes values move once, into the root, and
@@ -268,6 +271,14 @@ or to the caller's receiver is a constant offset rather than a load per
 level. An operation still stores a receiver it can't rebuild: the caller's,
 at the root, or that of a stdexec algorithm it's a child of; and a stdexec
 sender's operation still stores the one it's given.
+
+For the same reason guaranteed elision matters here: an operation must be
+constructed where it stays. GCC 13 and 14 return a trivially destructible
+class through a temporary when optimizing, if its copy and move constructors
+are only implicitly deleted. So every operation deletes its move constructor
+itself, and only operations within other phase-based operations are trivially
+destructible: one that somebody else's class holds has a destructor, so that
+class isn't trivially destructible either and doesn't need to know.
 
 Only the algorithm knows which child completes through which receiver, so
 each names, for each of its tags, the operation that holds a child
