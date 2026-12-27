@@ -931,14 +931,16 @@ namespace frames::typestate
   // construction.
   //
   // All of it relies on an operation being constructed where it stays, as
-  // guaranteed elision promises. GCC (13 and 14, at least) breaks that
-  // promise when optimizing, for a trivially destructible class whose copy
-  // and move constructors are only implicitly deleted: it returns one
-  // through a temporary. So every Op deletes its move constructor itself,
-  // rather than leave it to phases_, and only an operation within another's
-  // phases, or under a root, is trivially destructible: an operation
-  // somebody else holds has a destructor, so that its holder, who can't be
-  // expected to know this, isn't either.
+  // guaranteed elision promises, and on the compiler knowing that. GCC (9 to
+  // 17, at least) doesn't, for a trivially destructible class whose copy and
+  // move constructors are only implicitly deleted: returning one, it assumes
+  // that nothing else can point to it, so it can miss a write made through a
+  // receiver, or decide that a rebuilt receiver differs from the original.
+  // So every Op deletes its move constructor itself, rather than leave it to
+  // phases_, and only an operation within another's phases, or under a root,
+  // is trivially destructible: an operation somebody else holds has a
+  // destructor, so that its holder, who can't be expected to know this,
+  // isn't either.
 
   template <class Data, class Sndr, class Rcvr>
   struct part_child;
