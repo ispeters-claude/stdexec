@@ -39,6 +39,8 @@
  */
 #pragma once
 
+#include "bind.hpp"
+
 #include <exec/completion_signatures.hpp>
 #include <stdexec/execution.hpp>
 
@@ -461,24 +463,6 @@ namespace frames::typestate
 
     // Distinct empty types: two empty members of one type can't share an
     // address.
-    struct no_receiver
-    {};
-
-    // What an operation stores of a receiver it was connected with: nothing,
-    // if it can rebuild it.
-    template <bool Inlined, class Rcvr>
-    auto store_receiver([[maybe_unused]] Rcvr& rcvr)
-    {
-      if constexpr (Inlined)
-      {
-        return no_receiver();
-      }
-      else
-      {
-        return static_cast<Rcvr&&>(rcvr);
-      }
-    }
-
     struct no_carried_values
     {};
 
@@ -664,6 +648,161 @@ namespace frames::typestate
   template <class Rcvr>
   concept within_phases = requires { typename Rcvr::within_phases_t; };
 
+  // Env, with Query answered by a value of its own instead: what a phase
+  // gives its children to add or replace one query of the operation's
+  // environment.
+  template <class Query, class Value, class Env>
+  struct env_with
+  {
+    [[nodiscard]]
+    auto query(Query) const noexcept -> Value const &
+    {
+      return value;
+    }
+
+    template <class Q, class... As>
+      requires(!std::is_same_v<Q, Query>)
+           && requires(Env const & env, Q q, As&&... as) { env.query(q, static_cast<As&&>(as)...); }
+    [[nodiscard]]
+    auto query(Q q, As&&... as) const
+      noexcept(noexcept(std::declval<Env const &>().query(q, static_cast<As&&>(as)...)))
+        -> decltype(auto)
+    {
+      return env.query(q, static_cast<As&&>(as)...);
+    }
+
+    Value value;
+    Env   env;
+  };
+
+  // A receiver that names Sndr, the sender it's bound to, made from one that
+  // doesn't: Rcvr, and where the sender is. The operation it's given to has
+  // been bound, so it and whatever it makes from its sender's parts leave
+  // them where they are, whatever Rcvr's environment says to do with a sender
+  // that's connected: this one's asks for stored_sender.
+  template <class Sndr, class Rcvr>
+  struct naming_receiver
+  {
+    using receiver_concept = ex::receiver_t;
+
+    auto operator==(naming_receiver const &) const noexcept -> bool = default;
+
+    template <class... As>
+    void set_value(As&&... as) && noexcept
+    {
+      ex::set_value(static_cast<Rcvr&&>(rcvr), static_cast<As&&>(as)...);
+    }
+
+    template <class E>
+    void set_error(E&& e) && noexcept
+    {
+      ex::set_error(static_cast<Rcvr&&>(rcvr), static_cast<E&&>(e));
+    }
+
+    void set_stopped() && noexcept
+    {
+      ex::set_stopped(static_cast<Rcvr&&>(rcvr));
+    }
+
+    [[nodiscard]]
+    auto get_env() const noexcept -> decltype(auto)
+    {
+      using policies_t = policies_of_t<ex::env_of_t<Rcvr>>;
+      if constexpr (std::is_same_v<typename policies_t::data, stored_sender>)
+      {
+        return ex::get_env(rcvr);
+      }
+      else
+      {
+        using stored_t = policies<typename policies_t::ending,
+                                  typename policies_t::layout,
+                                  typename policies_t::entry,
+                                  stored_sender>;
+        return env_with<get_policies_t, stored_t, ex::env_of_t<Rcvr>>{{}, ex::get_env(rcvr)};
+      }
+    }
+
+    [[nodiscard]]
+    auto bound_sender() const noexcept -> Sndr&
+    {
+      return *sndr;
+    }
+
+    STDEXEC_ATTRIBUTE(no_unique_address) Rcvr rcvr;
+    Sndr* sndr;
+  };
+
+  // What an operation of type Op stores of its receiver, and how it gets it
+  // back: nothing, if the receiver can be rebuilt from where the operation
+  // is. get(op) is then a receiver equal to the one it was given, or else a
+  // reference to it.
+  template <class Op, class Rcvr>
+  struct receiver_store
+  {
+    static constexpr bool rebuilds = false;
+
+    explicit receiver_store(Rcvr& r)
+      : rcvr(static_cast<Rcvr&&>(r))
+    {}
+
+    auto get(Op*) noexcept -> Rcvr&
+    {
+      return rcvr;
+    }
+
+    // To complete it.
+    auto take(Op*) noexcept -> Rcvr&&
+    {
+      return static_cast<Rcvr&&>(rcvr);
+    }
+
+    STDEXEC_ATTRIBUTE(no_unique_address) Rcvr rcvr;
+  };
+
+  template <class Op, class Rcvr>
+    requires ex::inlinable_receiver<Rcvr, Op>
+  struct receiver_store<Op, Rcvr>
+  {
+    static constexpr bool rebuilds = true;
+
+    explicit receiver_store(Rcvr&) noexcept {}
+
+    auto get(Op* op) noexcept -> Rcvr
+    {
+      return Rcvr::make_receiver_for(op);
+    }
+
+    auto take(Op* op) noexcept -> Rcvr
+    {
+      return Rcvr::make_receiver_for(op);
+    }
+  };
+
+  // Of a naming_receiver whose own receiver can be rebuilt, where the sender
+  // is.
+  template <class Op, class Sndr, class Rcvr>
+    requires ex::inlinable_receiver<Rcvr, Op>
+  struct receiver_store<Op, naming_receiver<Sndr, Rcvr>>
+  {
+    static constexpr bool rebuilds = true;
+
+    explicit receiver_store(naming_receiver<Sndr, Rcvr>& r) noexcept
+      : sndr(r.sndr)
+    {}
+
+    auto get(Op* op) noexcept -> naming_receiver<Sndr, Rcvr>
+    {
+      return {Rcvr::make_receiver_for(op), sndr};
+    }
+
+    auto take(Op* op) noexcept -> naming_receiver<Sndr, Rcvr>
+    {
+      return get(op);
+    }
+
+    Sndr* sndr;
+  };
+
   // Whether an operation made from a sender used as Self only reads the
   // sender: when it's bound without consuming (Self is const), or connected
   // as an lvalue, which copies it and reads the copy.
@@ -683,52 +822,27 @@ namespace frames::typestate
   };
 
   //////////////////////////////////////////////////////////////////////////////
-  // bind: connects a sender that the caller keeps alive, unmoved, until the
-  // operation is destroyed, so the operation may refer into it instead of
-  // copying from it. Through a non-const reference the operation may consume
-  // the sender's data (move from it), as connecting an rvalue may.
-  //
-  // A sender opts in with a member bind(rcvr) &; for any other sender, bind
-  // moves it into connect.
+  // use_part: makes a child from sndr, a part of an operation's sender, the
+  // way the Data policy asks: under stored_sender the part stays where it
+  // is, so the child is bound to it (see bind.hpp); under split_sender the
+  // child is connected. Either way it consumes the part unless it's const.
 
   template <class Sndr, class Rcvr>
-  auto bind(Sndr& sndr, Rcvr rcvr)
+  auto use_part(Sndr& sndr, Rcvr rcvr)
   {
-    if constexpr (requires { sndr.bind(static_cast<Rcvr&&>(rcvr)); })
+    if constexpr (std::is_same_v<typename policies_of_t<ex::env_of_t<Rcvr>>::data, stored_sender>)
     {
-      return sndr.bind(static_cast<Rcvr&&>(rcvr));
+      return frames::bind(sndr, static_cast<Rcvr&&>(rcvr));
     }
     else
     {
-      return ex::connect(static_cast<Sndr&&>(sndr), static_cast<Rcvr&&>(rcvr));
+      return bind_t::connect_in_place(sndr, static_cast<Rcvr&&>(rcvr));
     }
   }
 
-  // Binding through a const reference doesn't consume: the operation only
-  // reads the sender, which stays usable for another bind. A sender opts in
-  // with a member bind(rcvr) const &; any other sender is connected as a const
-  // lvalue, which copies what it needs, or else copied and moved into
-  // connect.
+  // Sndr may be const, for a child that only reads it.
   template <class Sndr, class Rcvr>
-  auto bind(Sndr const & sndr, Rcvr rcvr)
-  {
-    if constexpr (requires { sndr.bind(static_cast<Rcvr&&>(rcvr)); })
-    {
-      return sndr.bind(static_cast<Rcvr&&>(rcvr));
-    }
-    else if constexpr (requires { ex::connect(sndr, static_cast<Rcvr&&>(rcvr)); })
-    {
-      return ex::connect(sndr, static_cast<Rcvr&&>(rcvr));
-    }
-    else
-    {
-      return ex::connect(Sndr(sndr), static_cast<Rcvr&&>(rcvr));
-    }
-  }
-
-  // Sndr may be const, to name the non-consuming bind.
-  template <class Sndr, class Rcvr>
-  using bind_result_t = decltype(typestate::bind(std::declval<Sndr&>(), std::declval<Rcvr>()));
+  using part_child_t = decltype(typestate::use_part(std::declval<Sndr&>(), std::declval<Rcvr>()));
 
   //////////////////////////////////////////////////////////////////////////////
   // phased: an operation's receiver, a carried region that lives as long as
@@ -938,35 +1052,6 @@ namespace frames::typestate
   // somebody else holds has a destructor, so that its holder, who can't be
   // expected to know this, isn't either.
 
-  template <class Data, class Sndr, class Rcvr>
-  struct part_child;
-
-  template <class Sndr, class Rcvr>
-  struct part_child<stored_sender, Sndr, Rcvr>
-  {
-    using type = bind_result_t<Sndr, Rcvr>;
-  };
-
-  template <class Sndr, class Rcvr>
-  struct part_child<split_sender, Sndr, Rcvr>
-  {
-    using type = bind_result_t<Sndr, Rcvr>;
-  };
-
-  // The type of a child that connect_part makes from a part of type Sndr
-  // (const if the part is only read), completing to Rcvr.
-  template <class Sndr, class Rcvr>
-  using part_child_t =
-    typename part_child<typename policies_of_t<ex::env_of_t<Rcvr>>::data, Sndr, Rcvr>::type;
-
-  // Whether an operation connected with Rcvr binds to a stored sender:
-  // Rcvr's environment asks for stored_sender, and Rcvr leads to the
-  // sender.
-  template <class Rcvr>
-  concept binds_stored =
-    std::is_same_v<typename policies_of_t<ex::env_of_t<Rcvr>>::data, stored_sender>
-    && requires(Rcvr const & r) { r.bound_sender(); };
-
   template <class Op, class Rcvr, class Parts, class Carried, class First, class... Rest>
   class phased
   {
@@ -978,7 +1063,7 @@ namespace frames::typestate
 
     static constexpr unsigned char none = 0xff;
 
-    static constexpr bool inlines_receiver = ex::inlinable_receiver<Rcvr, Op>;
+    using store_t = receiver_store<Op, Rcvr>;
 
     // What the connected and completed states hold (see above).
     static constexpr bool connected_holds_phase = std::is_same_v<Entry, connect_entry>;
@@ -1188,11 +1273,11 @@ namespace frames::typestate
     // operation only reads it.
     template <class CarriedInit, class... Incoming>
     phased(Rcvr rcvr, CarriedInit&& carried, Incoming&... incoming)
-      : rcvr_(detail::store_receiver<inlines_receiver>(rcvr))
+      : rcvr_(rcvr)
       , carried_(static_cast<CarriedInit&&>(carried))
       , parts_(make_parts(incoming...))
     {
-      if constexpr (inlines_receiver && std::equality_comparable<Rcvr>)
+      if constexpr (store_t::rebuilds && std::equality_comparable<Rcvr>)
       {
         // Whatever holds the operation must have it where from_child says.
         STDEXEC_ASSERT(receiver() == rcvr);
@@ -1237,16 +1322,9 @@ namespace frames::typestate
 
     // The operation's receiver: a reference to it, or if it isn't stored, a
     // receiver equal to it.
-    auto receiver() noexcept -> std::conditional_t<inlines_receiver, Rcvr, Rcvr&>
+    auto receiver() noexcept -> decltype(auto)
     {
-      if constexpr (inlines_receiver)
-      {
-        return Rcvr::make_receiver_for(op_of_phased(this));
-      }
-      else
-      {
-        return rcvr_;
-      }
+      return rcvr_.get(op_of_phased(this));
     }
 
     template <class Phase>
@@ -1376,7 +1454,7 @@ namespace frames::typestate
       }
       else
       {
-        return (receiver().bound_sender().*M);
+        return (sender().*M);
       }
     }
 
@@ -1385,16 +1463,16 @@ namespace frames::typestate
     {
       if constexpr (!split)
       {
-        return typestate::bind(receiver().bound_sender().*M, static_cast<R&&>(rcvr));
+        return typestate::use_part(sender().*M, static_cast<R&&>(rcvr));
       }
       else if constexpr (connected_on_entry<M>)
       {
         static_assert(sizeof...(Incoming) == 1, "a part connected on entry comes from the sender");
-        return typestate::bind(incoming.*M..., static_cast<R&&>(rcvr));
+        return typestate::use_part(incoming.*M..., static_cast<R&&>(rcvr));
       }
       else
       {
-        return typestate::bind(part<M>(), static_cast<R&&>(rcvr));
+        return typestate::use_part(part<M>(), static_cast<R&&>(rcvr));
       }
     }
 
@@ -1517,15 +1595,23 @@ namespace frames::typestate
     }
 
    private:
+    // The sender the operation is bound to: const if it only reads it,
+    // whether or not its receiver says so.
+    auto sender() noexcept -> decltype(auto)
+    {
+      using sndr_t = std::remove_reference_t<decltype(receiver().bound_sender())>;
+      return static_cast<maybe_const<read_only, sndr_t>&>(receiver().bound_sender());
+    }
+
     static auto op_of_phased(phased* self) noexcept -> Op*
     {
       return detail::before<Op>(self, offsetof(Op, phases_));
     }
 
     // The receiver, to complete it.
-    auto take_receiver() noexcept -> std::conditional_t<inlines_receiver, Rcvr, Rcvr&&>
+    auto take_receiver() noexcept -> decltype(auto)
     {
-      return static_cast<Rcvr&&>(receiver());
+      return rcvr_.take(op_of_phased(this));
     }
 
     template <class Call>
@@ -1867,8 +1953,7 @@ namespace frames::typestate
                          detail::no_slot_region>;
     using slot_flag_t = std::conditional_t<has_slot, bool, detail::no_slot_flag>;
 
-    STDEXEC_ATTRIBUTE(no_unique_address)
-    std::conditional_t<inlines_receiver, detail::no_receiver, Rcvr> rcvr_;
+    STDEXEC_ATTRIBUTE(no_unique_address) store_t rcvr_;
     STDEXEC_ATTRIBUTE(no_unique_address) Carried carried_;
     STDEXEC_ATTRIBUTE(no_unique_address) parts_storage_t parts_;
     STDEXEC_ATTRIBUTE(no_unique_address) live_t live_ { none_or_empty() };
@@ -1922,33 +2007,6 @@ namespace frames::typestate
     };
 
     using type = phased<Op, Rcvr, Parts, Carried, First, typename apply<Lists>::type...>;
-  };
-
-  // Env, with Query answered by a value of its own instead: what a phase
-  // gives its children to add or replace one query of the operation's
-  // environment.
-  template <class Query, class Value, class Env>
-  struct env_with
-  {
-    [[nodiscard]]
-    auto query(Query) const noexcept -> Value const &
-    {
-      return value;
-    }
-
-    template <class Q, class... As>
-      requires(!std::is_same_v<Q, Query>)
-           && requires(Env const & env, Q q, As&&... as) { env.query(q, static_cast<As&&>(as)...); }
-    [[nodiscard]]
-    auto query(Q q, As&&... as) const
-      noexcept(noexcept(std::declval<Env const &>().query(q, static_cast<As&&>(as)...)))
-        -> decltype(auto)
-    {
-      return env.query(q, static_cast<As&&>(as)...);
-    }
-
-    Value value;
-    Env   env;
   };
 
   // Children of one phase that run at once: a count of those still
@@ -2186,11 +2244,11 @@ namespace frames::typestate
     using rcvr_t = root_receiver<root, maybe_const<Const, Sndr>, Rcvr>;
     using op_t   = decltype(std::declval<maybe_const<Const, Sndr>&>().bind(std::declval<rcvr_t>()));
 
-    static constexpr bool inlines_receiver = ex::inlinable_receiver<Rcvr, root>;
+    using store_t = receiver_store<root, Rcvr>;
 
     template <class S>
     root(S&& sndr, Rcvr rcvr)
-      : rcvr_(detail::store_receiver<inlines_receiver>(rcvr))
+      : rcvr_(rcvr)
       , stored(static_cast<S&&>(sndr))
       , op(stored_ref().bind(rcvr_t{this}))
     {}
@@ -2209,21 +2267,14 @@ namespace frames::typestate
       return detail::before<root>(op, offsetof(root, op));
     }
 
-    auto receiver() noexcept -> std::conditional_t<inlines_receiver, Rcvr, Rcvr&>
+    auto receiver() noexcept -> decltype(auto)
     {
-      if constexpr (inlines_receiver)
-      {
-        return Rcvr::make_receiver_for(this);
-      }
-      else
-      {
-        return rcvr_;
-      }
+      return rcvr_.get(this);
     }
 
-    auto take_receiver() noexcept -> std::conditional_t<inlines_receiver, Rcvr, Rcvr&&>
+    auto take_receiver() noexcept -> decltype(auto)
     {
-      return static_cast<Rcvr&&>(receiver());
+      return rcvr_.take(this);
     }
 
     void start() & noexcept
@@ -2236,10 +2287,9 @@ namespace frames::typestate
       return stored;
     }
 
-    STDEXEC_ATTRIBUTE(no_unique_address)
-    std::conditional_t<inlines_receiver, detail::no_receiver, Rcvr> rcvr_;
-    Sndr                                                            stored;
-    op_t                                                            op;
+    STDEXEC_ATTRIBUTE(no_unique_address) store_t rcvr_;
+    Sndr stored;
+    op_t op;
   };
 
   // What a phase-based sender's connect returns: under stored_sender, a root
@@ -2262,6 +2312,29 @@ namespace frames::typestate
     else
     {
       return root<sndr_t, Rcvr>(static_cast<Sndr&&>(sndr), static_cast<Rcvr&&>(rcvr));
+    }
+  }
+
+  // What a phase-based sender's bind returns, under any policies: an
+  // operation that finds the sender through its receiver, which keeps a
+  // pointer to the sender if it couldn't name it already.
+  template <class Sndr, class Rcvr>
+  auto bind_sender(Sndr& sndr, Rcvr rcvr)
+  {
+    using sndr_t          = std::remove_const_t<Sndr>;
+    constexpr bool lvalue = std::is_const_v<Sndr>;
+    if constexpr (names_sender<Rcvr, Sndr>
+                  && std::is_same_v<typename policies_of_t<ex::env_of_t<Rcvr>>::data,
+                                    stored_sender>)
+    {
+      STDEXEC_ASSERT(std::addressof(rcvr.bound_sender()) == std::addressof(sndr));
+      return typename sndr_t::template opstate<Rcvr, lvalue>(static_cast<Rcvr&&>(rcvr));
+    }
+    else
+    {
+      using naming_t = naming_receiver<Sndr, Rcvr>;
+      return typename sndr_t::template opstate<naming_t, lvalue>(
+        naming_t{static_cast<Rcvr&&>(rcvr), std::addressof(sndr)});
     }
   }
 
@@ -2301,19 +2374,16 @@ namespace frames::typestate
     }
 
     template <class Rcvr>
-      requires binds_stored<Rcvr> && std::is_same_v<Binding, may_consume>
+      requires std::is_same_v<Binding, may_consume>
     auto bind(Rcvr rcvr) &
     {
-      STDEXEC_ASSERT(&rcvr.bound_sender() == static_cast<Derived*>(this));
-      return typename Derived::template opstate<Rcvr>(static_cast<Rcvr&&>(rcvr));
+      return bind_sender(static_cast<Derived&>(*this), static_cast<Rcvr&&>(rcvr));
     }
 
     template <class Rcvr>
-      requires binds_stored<Rcvr>
     auto bind(Rcvr rcvr) const &
     {
-      STDEXEC_ASSERT(&rcvr.bound_sender() == static_cast<Derived const *>(this));
-      return typename Derived::template opstate<Rcvr, true>(static_cast<Rcvr&&>(rcvr));
+      return bind_sender(static_cast<Derived const &>(*this), static_cast<Rcvr&&>(rcvr));
     }
   };
 

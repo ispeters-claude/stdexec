@@ -7,7 +7,7 @@ and `associate` with operation states that hold one *phase* at a time, written a
 `typestate.hpp`. The aim is a standard way of expressing an operation's
 states and transitions, so that lifetimes are correct by construction, at no
 cost relative to the established approach. The machinery is where the
-complexity lives, in about 2200 lines; each algorithm takes 100 to 170,
+complexity lives, in about 2400 lines; each algorithm takes 100 to 170,
 about a quarter of them completion signatures, except `when_all`, whose 450
 include about 120 working out its completion signatures and the types it
 stores, and `finally`, whose 260 include about 100 working out its
@@ -113,7 +113,7 @@ The four:
 - **Data**: where the sender's data lives once it's connected.
   `stored_sender`, the default, has `connect` move the sender into a small
   `root` operation, and every typestate sender then *binds* rather than
-  connects (`bind(rcvr) &`): its operation refers to the stored sender,
+  connects (`bind.hpp`, below): its operation refers to the stored sender,
   using its function in place and binding its children to its own child
   senders, so the stored sender is the carried state of the whole tree and
   nothing below the root copies it. A sender that can't bind (any stdexec
@@ -126,13 +126,38 @@ The four:
   reads a part with `part<M>()` and makes a child with
   `connect_part<M>(rcvr)`, which binds under one policy and connects under
   the other, so the algorithm doesn't depend on which. Each sender derives
-  from `phased_sender<S>`, which supplies `connect` under either policy and
-  `bind` under `stored_sender`. Senders that `let_value`'s function returns
+  from `phased_sender<S>`, which supplies `connect`, under either policy, and
+  `bind`. Senders that `let_value`'s function returns
   are created at run time, so their phase owns them either way.
 
-Under `stored_sender`, binding comes in two forms, like `connect` for
-rvalues and const lvalues, minus the move or copy. Through a non-const
-reference, `bind(rcvr) &` *consumes*: the operation may move from the stored
+`bind(sndr, rcvr)` (`bind.hpp`) is `connect` for a sender that somebody else
+keeps, alive and in place, until the operation is destroyed. It's a
+customization point of its own and doesn't depend on phases: any parent can
+bind any sender. A sender opts in with a member `bind(rcvr)`; any other is
+connected. The operation takes the reference it's given as the truth, and
+what it stores depends on what its receiver can do (section 14):
+
+| The receiver | A bound operation stores, besides its own state |
+|---|---|
+| is an `inlinable_receiver` and names the sender | nothing* |
+| is an `inlinable_receiver` | a pointer to the sender |
+| names the sender | the receiver |
+| does neither | the receiver and a pointer to the sender |
+
+\* A phase-based operation still stores the pointer if the environment asks
+for `split_sender`, to tell its children otherwise.
+
+A receiver names the sender with a member, `bound_sender()`, rather than
+through its environment: environments get forwarded to operations bound to
+other senders. It must be the sender bound to that receiver, which `bind`
+asserts. Every receiver a phase or a root binds with names its sender. The
+Data policy says what `connect` does with a sender, and so whether an
+algorithm binds its children or connects them; a sender that's bound directly
+stays where it is, and its operation binds its children, whatever the policy.
+
+Binding comes in two forms, like `connect` for rvalues and const lvalues,
+minus the move or copy. Through a non-const reference, `bind(rcvr) &`
+*consumes*: the operation may move from the stored
 sender (as `just` does when it hands over its values), which is then spent.
 Through a const reference, `bind(rcvr) const &` doesn't: the operation only
 reads the stored sender, so it's unchanged afterwards and can be bound
@@ -217,6 +242,7 @@ the stored sender as well, which is every level's carried data at once.
 | 11 | `finally` replaying its initial sender's value, error or stopped after its final sender, or completing as a failing final sender did, while its receiver destroys the operation from inside the completion; connecting its final sender just before its initial sender, by `connect` or by `start`, so that a final sender whose `connect` throws stops the initial sender from being connected; its final sender starting on its initial sender's completion scheduler, as `exec::finally`'s does. |
 | 12 | `associate` keeping its scope's association until its operation is destroyed, under every policy, as `stdexec::associate` does, and completing with `set_stopped()` when its scope refuses one. |
 | 13 | Connecting a sender as an lvalue, twice, and the copies that costs against stdexec's algorithms. |
+| 14 | `bind` under a parent that isn't one of these algorithms, with each kind of receiver, and the bytes each costs. |
 
 Costs (x86-64; GCC 14 and Clang 18, with libstdc++ or libc++, agree except
 where noted; "eager+start" is `eager_teardown` with `start_entry`, and
@@ -259,8 +285,8 @@ for the whole operation, so nothing a later phase could reuse is moved out
 of it. That's why `overlapped_layout` saves next to nothing there: `just`'s value
 stays in the stored sender rather than in the first phase.
 
-A bound operation stores no pointer to its sender: it asks its receiver
-(`bound_sender()`), whose type names the part of the parent's sender the
+Within the tree, a bound operation stores no pointer to its sender: it asks
+its receiver (`bound_sender()`), whose type names the part of the parent's sender the
 child is made from, and the root's receiver knows the stored sender. Nor
 does it store that receiver, since it can be rebuilt from the operation's own
 address (P3425, worded for C++26 by P3986 as `inlinable_receiver`): a
@@ -284,7 +310,10 @@ Only the algorithm knows which child completes through which receiver, so
 each names, for each of its tags, the operation that holds a child
 (`from_child`). `phased` asserts that the receiver it rebuilds equals the one
 it was connected with, and rebuilding one from an operation of another type
-doesn't compile.
+doesn't compile. That rules out a child whose `connect` or `bind` hands its
+receiver, unwrapped, to an operation inside its own: the receiver claims to be
+inlinable for any operation, since the type of the right one depends on the
+receiver's.
 
 `when_all` keeps its children's values in its phase until the last child
 completes, as stdexec's does, and moves them less often under

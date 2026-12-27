@@ -399,6 +399,78 @@ namespace
     }
   };
 
+  // Runs a sender it doesn't own, twice, by binding it: an ordinary operation
+  // that knows nothing of phases. Its child's receiver can be rebuilt from
+  // where the child is if Rebuilds, and names the sender if Names.
+  template <class Env, class Sndr, bool Rebuilds, bool Names>
+  struct twice
+  {
+    struct rcvr
+    {
+      using receiver_concept = ex::receiver_t;
+
+      static auto make_receiver_for(auto* child) noexcept -> rcvr
+        requires Rebuilds
+      {
+        // The child is the first member of the first member.
+        return {reinterpret_cast<twice*>(child)};
+      }
+
+      auto operator==(rcvr const &) const noexcept -> bool = default;
+
+      auto bound_sender() const noexcept -> Sndr const &
+        requires Names
+      {
+        return self->sndr;
+      }
+
+      auto get_env() const noexcept -> Env
+      {
+        return {};
+      }
+
+      template <class T>
+      void set_value(T const & value) && noexcept
+      {
+        self->total += value;
+      }
+
+      void set_error(std::exception_ptr) && noexcept {}
+
+      void set_stopped() && noexcept {}
+
+      twice* self;
+    };
+
+    using child_t = frames::bind_result_t<Sndr const, rcvr>;
+
+    explicit twice(Sndr const & s) noexcept
+      : sndr(s)
+    {}
+
+    twice(twice&&) = delete;
+
+    ~twice() {}
+
+    auto run() -> int
+    {
+      for (int i = 0; i != 2; ++i)
+      {
+        auto* op = ::new (static_cast<void*>(&child)) child_t(frames::bind(sndr, rcvr{this}));
+        ex::start(*op);
+        std::destroy_at(op);
+      }
+      return total;
+    }
+
+    union
+    {
+      child_t child;
+    };
+    Sndr const & sndr;
+    int          total = 0;
+  };
+
 #if defined(FRAMES_SHOW_USE_AFTER_FINISH)
   // A sender whose operation, wrongly, touches its own state after
   // completing.
@@ -1137,5 +1209,38 @@ int main()
                count_lvalue(
                  ex::let_value(ex::just(c), [](counted&) noexcept { return ex::just(); })),
                ts::let_value(ts::just(c), [](counted&) noexcept { return ts::just(); }));
+  }
+
+  {
+    section("14. bind works under any parent");
+    // twice binds one sender two times, without owning it. However little
+    // its receiver offers, and whatever its environment says about senders
+    // that are connected, nothing of the sender is copied; what the
+    // operation stores depends on what the receiver can do.
+    auto c    = counted();
+    auto sndr = ts::then(ts::just(20),
+                         [c](int i) noexcept
+                         {
+                           (void) c;
+                           return i + 1;
+                         });
+    auto show = [&]<class Env, bool Rebuilds, bool Names>(char const * label)
+    {
+      using twice_t  = twice<Env, decltype(sndr), Rebuilds, Names>;
+      counted::moves = counted::copies = 0;
+      int const total                  = twice_t(sndr).run();
+      std::printf("    %-34s %3zu bytes, %d copies, total %d\n",
+                  label,
+                  sizeof(typename twice_t::child_t),
+                  counted::copies,
+                  total);
+    };
+    using stored = ts::policies_env<forward::policies<>>;
+    using split  = ts::policies_env<eager_split::policies<>>;
+    show.template operator()<stored, true, true>("rebuilt, names the sender:");
+    show.template operator()<stored, true, false>("rebuilt:");
+    show.template operator()<stored, false, true>("names the sender:");
+    show.template operator()<stored, false, false>("neither:");
+    show.template operator()<split, false, false>("neither, asking for split_sender:");
   }
 }

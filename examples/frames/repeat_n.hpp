@@ -58,7 +58,7 @@ namespace frames::typestate
 
       using parts_t = maybe_const<Const, parts<&repeat_n_sender::sndr_>>;
       using rcvr_t  = phase_receiver<opstate, Rcvr, iteration_tag, &repeat_n_sender::sndr_>;
-      using child_t = bind_result_t<Sndr const, rcvr_t>;
+      using child_t = part_child_t<Sndr const, rcvr_t>;
 
       struct carried
       {
@@ -70,7 +70,7 @@ namespace frames::typestate
         using reentered = void;
 
         explicit iteration(opstate* op)
-          : child(typestate::bind(op->child_sender(), rcvr_t{op}))
+          : child(typestate::use_part(op->child_sender(), rcvr_t{op}))
         {}
 
         child_t child;

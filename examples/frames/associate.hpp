@@ -212,7 +212,7 @@ namespace frames::typestate
       template <class R>
       struct bound_child
       {
-        using type = bind_result_t<Sndr const, R>;
+        using type = part_child_t<Sndr const, R>;
       };
 
       template <class R>
@@ -231,7 +231,7 @@ namespace frames::typestate
         template <class... Incoming>
           requires Const
         explicit running(opstate* op, Incoming&... incoming)
-          : child(typestate::bind(op->data(incoming...).sender(), rcvr_t{{op}}))
+          : child(typestate::use_part(op->data(incoming...).sender(), rcvr_t{{op}}))
         {}
 
         template <class... Incoming>
