@@ -449,10 +449,12 @@ namespace frames::typestate
     };
 
     // The To that holds what's at member, offset bytes into it. The standard
-    // doesn't define walking outward like this, whatever offsetof says, and
-    // GCC (13 and 14, at least) can lose a write made through the result when
-    // the To was returned by a function that isn't inlined; launder hides
-    // where the pointer came from.
+    // doesn't define walking outward like this, whatever offsetof says. The
+    // launder is for a GCC bug (12 to 17, at least) that isn't about that: if
+    // a function that isn't inlined returns an object with a pointer into its
+    // own middle, GCC takes the pointer to point to the object's start.
+    // Stepping back from it then seems to leave the object, and a write made
+    // through the result can be lost.
     template <class To, class Member>
     auto before(Member* member, std::size_t offset) noexcept -> To*
     {
