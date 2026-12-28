@@ -397,16 +397,6 @@ namespace frames::typestate
 
   namespace detail
   {
-    // Empty; constructible from anything, which it ignores.
-    struct empty
-    {
-      empty() = default;
-
-      template <class... Args>
-      constexpr explicit empty(Args&&...) noexcept
-      {}
-    };
-
     // Bytes that AddressSanitizer reports any access to until they're
     // unpoisoned, and that are unpoisoned again when this is destroyed.
     template <std::size_t Size, std::size_t Align>
@@ -443,6 +433,110 @@ namespace frames::typestate
       alignas(Align) std::byte bytes[Size];
     };
 
+    // One of Ts, or none of them yet. Unlike an object made in an array of
+    // bytes, each is a subobject of this, whose address it shares: they're
+    // pointer-interconvertible, however deeply rest nests, so a pointer to one
+    // converts to a pointer to this.
+    template <class T, class... Ts>
+    union one_of
+    {
+      one_of() noexcept {}
+
+      one_of(one_of&&) = delete;
+
+      ~one_of()
+        requires(std::is_trivially_destructible_v<T> && ... && std::is_trivially_destructible_v<Ts>)
+      = default;
+
+      // Whoever constructed the one that's live destroys it.
+      ~one_of() {}
+
+      T             first;
+      one_of<Ts...> rest;
+    };
+
+    template <class T>
+    union one_of<T>
+    {
+      one_of() noexcept {}
+
+      one_of(one_of&&) = delete;
+
+      ~one_of()
+        requires std::is_trivially_destructible_v<T>
+      = default;
+
+      ~one_of() {}
+
+      T first;
+    };
+
+    // Constructs the one at index I, starting the lifetimes of the unions
+    // that hold it on the way.
+    template <std::size_t I, class T, class... Ts, class... Args>
+    auto construct_in(one_of<T, Ts...>& u, Args&&... args) -> auto&
+    {
+      if constexpr (I == 0)
+      {
+        return *::new (static_cast<void*>(std::addressof(u.first))) T(static_cast<Args&&>(args)...);
+      }
+      else
+      {
+        auto* rest = ::new (static_cast<void*>(std::addressof(u.rest))) one_of<Ts...>();
+        return detail::construct_in<I - 1>(*rest, static_cast<Args&&>(args)...);
+      }
+    }
+
+    template <std::size_t I, class T, class... Ts>
+    auto get_in(one_of<T, Ts...>& u) noexcept -> auto&
+    {
+      if constexpr (I == 0)
+      {
+        return u.first;
+      }
+      else
+      {
+        return detail::get_in<I - 1>(u.rest);
+      }
+    }
+
+    // A one_of whose bytes AddressSanitizer guards, as guarded_bytes does.
+    template <class... Ts>
+    struct guarded_union
+    {
+      using union_t = one_of<Ts...>;
+
+      guarded_union() noexcept
+      {
+        poison(sizeof(union_t));
+      }
+
+      guarded_union(guarded_union&&) = delete;
+
+#if FRAMES_ASAN
+      ~guarded_union()
+      {
+        unpoison(sizeof(union_t));
+      }
+#endif
+
+      void poison([[maybe_unused]] std::size_t size) noexcept
+      {
+#if FRAMES_ASAN
+        __asan_poison_memory_region(std::addressof(u), size);
+#endif
+      }
+
+      void unpoison([[maybe_unused]] std::size_t size) noexcept
+      {
+#if FRAMES_ASAN
+        __asan_unpoison_memory_region(std::addressof(u), size);
+#endif
+      }
+
+      union_t u;
+    };
+
     // The To that holds what's at member, offset bytes into it. The standard
     // doesn't define walking outward like this, whatever offsetof says. The
     // launder is for a GCC bug (12 to 17, at least) that isn't about that: if
@@ -456,22 +550,44 @@ namespace frames::typestate
       return std::launder(reinterpret_cast<To*>(reinterpret_cast<std::byte*>(member) - offset));
     }
 
-    // Distinct empty types: two empty members of one type can't share an
-    // address.
-    struct no_carried_values
-    {};
+    // What Op holds instead of something it doesn't need, Which. Two empty
+    // subobjects of one type can't share an address, and Op's child is a
+    // subobject of Op, at the same address: so that neither needs padding on
+    // the other's account, each has empty types of its own. Constructible from
+    // anything, which it ignores.
+    template <class Op, auto Which>
+    struct absent
+    {
+      absent() = default;
 
-    struct no_scoped_region
-    {};
+      template <class... Args>
+      constexpr explicit absent(Args&&...) noexcept
+      {}
+    };
 
-    struct no_active_region
-    {};
+    enum class region
+    {
+      carried,
+      parts,
+      live,
+      slot_live,
+      received,
+      scoped,
+      active,
+      slot
+    };
 
-    struct no_slot_region
-    {};
+    template <class Op, class Slot>
+    struct slot_region
+    {
+      using type = guarded_union<Slot>;
+    };
 
-    struct no_slot_flag
-    {};
+    template <class Op>
+    struct slot_region<Op, void>
+    {
+      using type = absent<Op, region::slot>;
+    };
 
     // What a phase receives: Phase::received_t if it names one, otherwise
     // void.
@@ -613,9 +729,6 @@ namespace frames::typestate
     template <auto M, auto Connects>
     inline constexpr bool connects_names =
       connects_of<std::remove_cv_t<decltype(Connects)>>::template names<M, Connects>;
-
-    struct no_parts
-    {};
 
     template <class T>
     inline constexpr std::size_t size_of = sizeof(T);
@@ -1226,7 +1339,8 @@ namespace frames::typestate
       return true;
     }
 
-    using live_t = std::conditional_t<track_live, unsigned char, detail::empty>;
+    using live_t =
+      std::conditional_t<track_live, unsigned char, detail::absent<Op, detail::region::live>>;
 
     static constexpr bool split = std::is_same_v<Data, split_sender>;
 
@@ -1277,8 +1391,9 @@ namespace frames::typestate
     template <auto... Ms>
     struct split_parts<parts<Ms...>>
     {
-      using product_t =
-        product<std::conditional_t<connected_on_entry<Ms>, nothing, detail::member_type_t<Ms>>...>;
+      using product_t = product<std::conditional_t<connected_on_entry<Ms>,
+                                                   detail::absent<Op, Ms>,
+                                                   detail::member_type_t<Ms>>...>;
 
       // Takes the parts straight from the sender: a function returning a
       // product_t might not have its result elided into parts_, which is
@@ -1305,7 +1420,7 @@ namespace frames::typestate
       {
         if constexpr (connected_on_entry<M>)
         {
-          return nothing();
+          return detail::absent<Op, M>();
         }
         else if constexpr (read_only)
         {
@@ -1322,7 +1437,7 @@ namespace frames::typestate
     using parts_storage_t =
       std::conditional_t<split,
                          typename split_parts<std::remove_const_t<Parts>>::type,
-                         detail::no_parts>;
+                         detail::absent<Op, detail::region::parts>>;
 
    public:
     // Under split_sender, `incoming` is the sender being connected; the
@@ -1391,7 +1506,7 @@ namespace frames::typestate
     static auto op_of_phase(Phase* phase) noexcept -> Op*
     {
       static_assert(index_of<Phase> != none, "not one of this operation's phases");
-      return op_of_phased(detail::before<phased>(phase, offsetof(phased, storage_)));
+      return op_of_phased(phased_of<&phased::storage_>(phase, offsetof(phased, storage_)));
     }
 
     template <class Phase, class Child>
@@ -1408,7 +1523,8 @@ namespace frames::typestate
       static_assert(std::is_same_v<Child, decltype(Slot::child)>,
                     "a receiver can only be rebuilt from the operation it was connected to");
       return op_of_phased(
-        detail::before<phased>(child, offsetof(phased, slot_) + offsetof(Slot, child)));
+        phased_of<&phased::slot_>(detail::before<Slot>(child, offsetof(Slot, child)),
+                                  offsetof(phased, slot_)));
     }
 
     // Phase, while it's live: for its children's environments and its
@@ -1423,7 +1539,7 @@ namespace frames::typestate
       requires has_slot
     auto slot() noexcept -> Slot&
     {
-      return *std::launder(reinterpret_cast<Slot*>(slot_.bytes));
+      return detail::get_in<0>(slot_.u);
     }
 
     // Nothing may touch the operation once fn has returned, if fn finished
@@ -1652,6 +1768,18 @@ namespace frames::typestate
       return static_cast<maybe_const<read_only, sndr_t>&>(receiver().bound_sender());
     }
 
+    // The operation's phases, from one of the members of the guarded union
+    // that Region points to, which starts offset bytes into them.
+    template <auto Region, class Member>
+    static auto phased_of(Member* member, std::size_t offset) noexcept -> phased*
+    {
+      using region_t = detail::member_type_t<Region>;
+      using union_t  = typename region_t::union_t;
+      // Pointer-interconvertible ([basic.compound]).
+      auto* u = reinterpret_cast<union_t*>(member);
+      return detail::before<phased>(u, offset + offsetof(region_t, u));
+    }
+
     static auto op_of_phased(phased* self) noexcept -> Op*
     {
       return detail::before<Op>(self, offsetof(Op, phases_));
@@ -1681,7 +1809,7 @@ namespace frames::typestate
     template <class Phase>
     auto get() noexcept -> Phase&
     {
-      return *std::launder(reinterpret_cast<Phase*>(storage_.bytes));
+      return detail::get_in<index_of<Phase>>(storage_.u);
     }
 
     template <class Phase, class... Args>
@@ -1689,8 +1817,8 @@ namespace frames::typestate
     {
       static_assert(index_of<Phase> != none, "not one of this operation's phases");
       storage_.unpoison(sizeof(Phase));
-      Phase& phase = *::new (static_cast<void*>(storage_.bytes))
-                       Phase(static_cast<Args&&>(args)...);
+      Phase& phase = detail::construct_in<index_of<Phase>>(storage_.u,
+                                                           static_cast<Args&&>(args)...);
       if constexpr (track_live)
       {
         live_ = index_of<Phase>;
@@ -1736,7 +1864,7 @@ namespace frames::typestate
         slot_.unpoison(sizeof(slot_t));
         STDEXEC_TRY
         {
-          ::new (static_cast<void*>(slot_.bytes)) slot_t(args...);
+          detail::construct_in<0>(slot_.u, args...);
         }
         STDEXEC_CATCH_ALL
         {
@@ -1904,10 +2032,11 @@ namespace frames::typestate
       ex::set_error(take_receiver(), std::current_exception());
     }
 
-    static constexpr bool any_receive = (receives<Rest> || ...);
+    using carried_t = std::conditional_t<std::is_same_v<Carried, nothing>,
+                                         detail::absent<Op, detail::region::carried>,
+                                         Carried>;
 
-    static constexpr std::size_t storage_size  = std::max({sizeof(First), sizeof(Rest)...});
-    static constexpr std::size_t storage_align = std::max({alignof(First), alignof(Rest)...});
+    static constexpr bool any_receive = (receives<Rest> || ...);
 
     static constexpr std::size_t scoped_size = std::max(
       {detail::size_of<received_t<Rest>>..., std::size_t(0)});
@@ -1919,11 +2048,11 @@ namespace frames::typestate
                          std::variant<std::monostate,
                                       typename detail::or_monostate<received_t<First>>::type,
                                       typename detail::or_monostate<received_t<Rest>>::type...>,
-                         detail::no_carried_values>;
+                         detail::absent<Op, detail::region::received>>;
 
     using scoped_region_t = std::conditional_t<scoped && any_receive,
                                                detail::guarded_bytes<scoped_size, scoped_align>,
-                                               detail::no_scoped_region>;
+                                               detail::absent<Op, detail::region::scoped>>;
 
     using env_t = ex::env_of_t<Rcvr>;
 
@@ -1934,16 +2063,14 @@ namespace frames::typestate
 
     using active_region_t = std::conditional_t<active_size != 0,
                                                detail::guarded_bytes<active_size, active_align>,
-                                               detail::no_active_region>;
+                                               detail::absent<Op, detail::region::active>>;
 
-    using slot_region_t =
-      std::conditional_t<has_slot,
-                         detail::guarded_bytes<detail::size_of<slot_t>, detail::align_of<slot_t>>,
-                         detail::no_slot_region>;
-    using slot_flag_t = std::conditional_t<has_slot, bool, detail::no_slot_flag>;
+    using slot_region_t = typename detail::slot_region<Op, slot_t>::type;
+    using slot_flag_t =
+      std::conditional_t<has_slot, bool, detail::absent<Op, detail::region::slot_live>>;
 
     STDEXEC_ATTRIBUTE(no_unique_address) store_t rcvr_;
-    STDEXEC_ATTRIBUTE(no_unique_address) Carried carried_;
+    STDEXEC_ATTRIBUTE(no_unique_address) carried_t carried_;
     STDEXEC_ATTRIBUTE(no_unique_address) parts_storage_t parts_;
     STDEXEC_ATTRIBUTE(no_unique_address) live_t live_ { none_or_empty() };
     STDEXEC_ATTRIBUTE(no_unique_address) slot_flag_t slot_live_ {};
@@ -1951,7 +2078,7 @@ namespace frames::typestate
     STDEXEC_ATTRIBUTE(no_unique_address) scoped_region_t scoped_;
     STDEXEC_ATTRIBUTE(no_unique_address) active_region_t active_;
     STDEXEC_ATTRIBUTE(no_unique_address) slot_region_t slot_;
-    detail::guarded_bytes<storage_size, storage_align> storage_;
+    detail::guarded_union<First, Rest...> storage_;
 
     static constexpr auto none_or_empty() noexcept -> live_t
     {

@@ -265,7 +265,7 @@ which requires every sender but the last to send no values, so `s` is
                            bytes   moves   bytes   moves   bytes   moves   bytes   moves   bytes   moves
 let_value(just(v), fn)*      560   2 (0)     516   3 (0)     516   2 (0)     516   3 (0)     514   3 (0)
   ... scoped_layout                          515   3 (0)     515   2 (0)     515   3 (0)     513   3 (0)
-sequence(s, just(v))         568   2 (0)     514   3 (0)     514   1 (0)     514   3 (0)     514   4 (0)
+sequence(s, just(v))         568   2 (0)     514   3 (0)     514   1 (0)     514   3 (0)     513   4 (0)
 then(just(v), fn)             24   3 (0)      12   5 (0)      12   3 (0)      12   5 (0)       8   5 (0)
 when_all of two just(v)     1088   6 (0)    1040   8 (0)    1040   4 (0)    1040   8 (0)    1040   8 (0)
 finally(just(v), just())*    584   2 (0)     536   4 (0)     536   2 (0)     536   4 (0)     528   4 (0)
@@ -301,8 +301,23 @@ hold in a `product` (`product.hpp`) rather than a `std::tuple`, and as
 members rather than in base classes: each is standard-layout if what it was
 given is. That isn't up to the example entirely, since a caller's values,
 functions and receiver needn't be, and stdexec's own operations, which
-derive from their state, aren't. A `phased` is still standard-layout around a
-child that isn't, because it holds its phases in an array of bytes.
+derive from their state, aren't.
+
+`phased` holds its phases in a union rather than constructing them in an array
+of bytes. Either way each starts where the storage does, but [basic.compound]
+gives no way from an object to the array of bytes it was constructed in, while
+a union and its members are pointer-interconvertible, so that step of the walk
+is defined, unlike the steps from a member to the class that holds it. The
+union costs two things that the bytes hid:
+
+- A phase that isn't standard-layout, because its child is a stdexec
+  operation, say, makes the union, `phased` and every operation around them
+  not standard-layout either, so the walk relies on the compiler's support for
+  `offsetof` on such classes at every level.
+- Empty subobjects of one type can't share an address, so an operation
+  and its child can't both have, say, a `nothing` where they both start. `phased`
+  has empty types of its own for each operation, but the same empty function
+  given to two nested `then`s may still take up space.
 
 For the same reason guaranteed elision matters here: an operation must be
 constructed where it stays, and the compiler must know that. GCC (9 to 17, at
