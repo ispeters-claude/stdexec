@@ -142,13 +142,25 @@ namespace frames::typestate
       template <class Tag, class... Ts>
       struct finalizing
       {
-        using received_t = std::tuple<Ts...>;
+        using received_t = product<Ts...>;
+
+        // A pointer, since a reference member would keep the phase from being
+        // standard-layout.
+        struct final_ref
+        {
+          void start() & noexcept
+          {
+            ex::start(*child);
+          }
+
+          final_child_t* child;
+        };
 
         explicit finalizing(opstate* op) noexcept
-          : child(op->phases_.slot().child)
+          : child{std::addressof(op->phases_.slot().child)}
         {}
 
-        final_child_t& child;
+        final_ref child;
       };
 
       // Works out final's environment from initial before either is
@@ -218,9 +230,9 @@ namespace frames::typestate
           [this]<class Tag, class... Ts>(finalizing<Tag, Ts...>&)
           {
             using phase_t = finalizing<Tag, Ts...>;
-            std::apply([this](Ts&... ts)
-                       { phases_.template finish<phase_t>(Tag(), std::move(ts)...); },
-                       phases_.template received<phase_t>());
+            frames::apply([this](Ts&... ts)
+                          { phases_.template finish<phase_t>(Tag(), std::move(ts)...); },
+                          phases_.template received<phase_t>());
           });
       }
 

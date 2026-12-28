@@ -53,7 +53,7 @@ namespace frames::typestate
     template <class... Ts>
     struct single_list<type_list<type_list<Ts...>>>
     {
-      using tuple = std::tuple<Ts...>;
+      using tuple = product<Ts...>;
     };
 
     // A child's values, as a tuple, or no_values.
@@ -69,14 +69,14 @@ namespace frames::typestate
     };
 
     template <class... Ts>
-    struct concat_values<std::tuple<Ts...>>
+    struct concat_values<product<Ts...>>
     {
       using type = ex::completion_signatures<ex::set_value_t(Ts...)>;
     };
 
     template <class... As, class... Bs, class... Rest>
-    struct concat_values<std::tuple<As...>, std::tuple<Bs...>, Rest...>
-      : concat_values<std::tuple<As..., Bs...>, Rest...>
+    struct concat_values<product<As...>, product<Bs...>, Rest...>
+      : concat_values<product<As..., Bs...>, Rest...>
     {};
 
     // No room for errors, for children that can't fail.
@@ -100,13 +100,6 @@ namespace frames::typestate
     template <class Sigs>
     using errors_variant_t = typename errors_variant_of<error_list_t<Sigs>>::type;
   }  // namespace detail
-
-  // One of when_all's senders, as a member an operation can point to.
-  template <std::size_t I, class Sndr>
-  struct when_all_slot
-  {
-    Sndr sndr;
-  };
 
   namespace detail
   {
@@ -147,13 +140,14 @@ namespace frames::typestate
   template <std::size_t... Is, class... Sndrs>
   struct when_all_sender<std::index_sequence<Is...>, Sndrs...>
     : phased_sender<when_all_sender<std::index_sequence<Is...>, Sndrs...>>
-    , when_all_slot<Is, Sndrs>...
   {
+    product<Sndrs...> sndrs_;
+
     template <std::size_t I>
     using sndr_t = std::tuple_element_t<I, std::tuple<Sndrs...>>;
 
     template <std::size_t I>
-    static constexpr auto member = &when_all_slot<I, sndr_t<I>>::sndr;
+    static constexpr auto member = element<&when_all_sender::sndrs_, I>();
 
     template <class Self, class... Env>
     static consteval auto get_completion_signatures()
@@ -207,7 +201,7 @@ namespace frames::typestate
       template <std::size_t I>
       using sigs_t = ex::completion_signatures_of_t<cv_sndr_t<I>, env_t>;
 
-      using values_t = std::tuple<std::optional<detail::when_all_tuple_t<sigs_t<Is>>>...>;
+      using values_t = product<std::optional<detail::when_all_tuple_t<sigs_t<Is>>>...>;
 
       // Otherwise the last child can't arrive with every child's values.
       static constexpr bool all_send_values =
@@ -243,20 +237,14 @@ namespace frames::typestate
         child_t<I> child;
       };
 
-      struct children_t : child_slot<Is>...
-      {
-        template <class... Incoming>
-        explicit children_t(opstate* op, Incoming&... incoming)
-          : child_slot<Is>(op, incoming...)...
-        {}
-      };
+      using children_t = product<child_slot<Is>...>;
 
       using join_t = std::conditional_t<stops, join_scope, join_count>;
 
-      // The phase is its children's join scope, set up before them, since
+      // The phase has its children's join scope, set up before them, since
       // their environments carry its token. While it runs, its receiver's
       // stop requests reach it. Children that can't fail only need counting.
-      struct running : join_t
+      struct running
       {
         static constexpr parts<member<Is>...> connects{};
         using active_t =
@@ -264,9 +252,17 @@ namespace frames::typestate
 
         template <class... Incoming>
         explicit running(opstate* op, Incoming&... incoming)
-          : join_t(sizeof...(Sndrs))
-          , children(op, incoming...)
+          : join(sizeof...(Sndrs))
+          , children(each_from, op, incoming...)
         {}
+
+        // What active_t is constructed from.
+        operator join_t&() noexcept
+        {
+          return join;
+        }
+
+        join_t join;
 
         std::atomic<outcome> state{outcome::values};
         values_t             values;
@@ -285,8 +281,9 @@ namespace frames::typestate
         using slot_t = child_slot<I>;
         static_assert(std::is_same_v<Child, child_t<I>>,
                       "a receiver can only be rebuilt from the operation it was connected to");
-        auto* children = static_cast<children_t*>(
-          detail::before<slot_t>(child, offsetof(slot_t, child)));
+        auto* children = detail::before<children_t>(child,
+                                                    frames::product_offset<children_t, I>()
+                                                      + offsetof(slot_t, child));
         return phased_t::op_of_phase(
           detail::before<running>(children, offsetof(running, children)));
       }
@@ -296,7 +293,7 @@ namespace frames::typestate
       void start() & noexcept
       {
         phases_.begin([](running& phase) noexcept
-                      { (ex::start(static_cast<child_slot<Is>&>(phase.children).child), ...); },
+                      { (ex::start(frames::get<Is>(phase.children).child), ...); },
                       this);
       }
 
@@ -305,7 +302,7 @@ namespace frames::typestate
       {
         if constexpr (stops)
         {
-          return {phases_.template live<running>().token(), ex::get_env(phases_.receiver())};
+          return {phases_.template live<running>().join.token(), ex::get_env(phases_.receiver())};
         }
         else
         {
@@ -321,7 +318,7 @@ namespace frames::typestate
         {
           auto keep = [&]
           {
-            std::get<I>(phase.values).emplace(static_cast<As&&>(as)...);
+            frames::get<I>(phase.values).emplace(static_cast<As&&>(as)...);
           };
           if constexpr (typestate::copy_may_throw<As...>)
           {
@@ -336,7 +333,7 @@ namespace frames::typestate
             keep();
           }
         }
-        done(phase.arrive());
+        done(phase.join.arrive());
       }
 
       template <std::size_t I, class E>
@@ -363,7 +360,7 @@ namespace frames::typestate
           running& phase    = phases_.template live<running>();
           outcome  expected = outcome::values;
           phase.state.compare_exchange_strong(expected, outcome::stopped);
-          done(phase.stop_and_arrive());
+          done(phase.join.stop_and_arrive());
         }
         else
         {
@@ -394,7 +391,7 @@ namespace frames::typestate
             keep();
           }
         }
-        done(phase.stop_and_arrive());
+        done(phase.join.stop_and_arrive());
       }
 
       void done(bool last) noexcept
@@ -411,9 +408,9 @@ namespace frames::typestate
           {
             std::apply([this](auto&... vs)
                        { phases_.template finish<running>(ex::set_value, std::move(vs)...); },
-                       std::tuple_cat(std::apply([](auto&... v)
-                                                 { return std::forward_as_tuple(v...); },
-                                                 *std::get<Is>(phase.values))...));
+                       std::tuple_cat(frames::apply([](auto&... v)
+                                                    { return std::forward_as_tuple(v...); },
+                                                    *frames::get<Is>(phase.values))...));
           }
           break;
         case outcome::error:
@@ -448,7 +445,7 @@ namespace frames::typestate
   {
     return when_all_sender<std::index_sequence_for<Sndrs...>, std::decay_t<Sndrs>...>{
       {},
-      {static_cast<Sndrs&&>(sndrs)}...};
+      product<std::decay_t<Sndrs>...>(static_cast<Sndrs&&>(sndrs)...)};
   }
 }  // namespace frames::typestate
 

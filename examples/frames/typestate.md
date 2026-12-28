@@ -298,6 +298,15 @@ level. An operation still stores a receiver it can't rebuild: the caller's,
 at the root, or that of a stdexec algorithm it's a child of; and a stdexec
 sender's operation still stores the one it's given.
 
+Those offsets come from `offsetof`, which a compiler only has to support for
+standard-layout classes. So operations, phases and senders keep what they
+hold in a `product` (`product.hpp`) rather than a `std::tuple`, and as
+members rather than in base classes: each is standard-layout if what it was
+given is. That isn't up to the example entirely, since a caller's values,
+functions and receiver needn't be, and stdexec's own operations, which
+derive from their state, aren't. A `phased` is still standard-layout around a
+child that isn't, because it holds its phases in an array of bytes.
+
 For the same reason guaranteed elision matters here: an operation must be
 constructed where it stays, and the compiler must know that. GCC (9 to 17, at
 least) doesn't, for a trivially destructible class whose copy and move

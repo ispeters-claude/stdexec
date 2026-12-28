@@ -40,6 +40,7 @@
 #pragma once
 
 #include "bind.hpp"
+#include "product.hpp"
 
 #include <exec/completion_signatures.hpp>
 #include <stdexec/execution.hpp>
@@ -72,9 +73,11 @@
 #  include <sanitizer/asan_interface.h>
 #endif
 
-// Rebuilding a receiver from where its operation is takes offsetof, which
-// GCC and Clang support for these types, though not every compiler has to,
-// and stepping outward from a member (see detail::before).
+// Rebuilding a receiver from where its operation is takes offsetof and
+// stepping outward from a member (see detail::before). Everything here is
+// standard-layout if what it's given is, but the senders, functions, values
+// and receivers it's given needn't be. offsetof is then only conditionally
+// supported; GCC and Clang support it.
 #if defined(__GNUC__)
 #  pragma GCC diagnostic push
 #  pragma GCC diagnostic ignored "-Winvalid-offsetof"
@@ -118,7 +121,16 @@ namespace frames::typestate
   struct split_sender
   {};
 
-  // The parts of a sender that its operation uses, as pointers to members.
+  // Element I of the product that Member points to, as one of a sender's
+  // parts.
+  template <auto Member, std::size_t I>
+  struct element
+  {
+    auto operator==(element const &) const noexcept -> bool = default;
+  };
+
+  // The parts of a sender that its operation uses, as pointers to members,
+  // or as an element of one.
   template <auto... Members>
   struct parts
   {};
@@ -546,6 +558,13 @@ namespace frames::typestate
       using type = T;
     };
 
+    template <auto Member, std::size_t I>
+    struct member_of<element<Member, I>>
+    {
+      using product_t = typename member_of<std::remove_cv_t<decltype(Member)>>::type;
+      using type = std::remove_reference_t<decltype(frames::get<I>(std::declval<product_t&>()))>;
+    };
+
     // No member: what phase_receiver's Part is for a child made at run time.
     template <>
     struct member_of<std::nullptr_t>
@@ -555,7 +574,19 @@ namespace frames::typestate
 
     // The type of the member M points to.
     template <auto M>
-    using member_type_t = typename member_of<decltype(M)>::type;
+    using member_type_t = typename member_of<std::remove_cv_t<decltype(M)>>::type;
+
+    template <class S, class T, class C>
+    constexpr auto part_of(S& sndr, T C::* member) noexcept -> auto&
+    {
+      return sndr.*member;
+    }
+
+    template <class S, auto Member, std::size_t I>
+    constexpr auto part_of(S& sndr, element<Member, I>) noexcept -> auto&
+    {
+      return frames::get<I>(sndr.*Member);
+    }
 
     // Whether an operation was bound through a const reference: every
     // phase-based operation is Sndr::opstate<Rcvr, Const> (see
@@ -1167,9 +1198,7 @@ namespace frames::typestate
 
     // Whether the operation only reads its sender, so that under
     // split_sender its parts are copied, and part<M>() gives them out as
-    // const. They're stored non-const all the same, so that what moves
-    // them (a compiler that doesn't elide the copy of make_parts' result
-    // into parts_, which is [[no_unique_address]]) can.
+    // const.
     static constexpr bool read_only = std::is_const_v<Parts>;
 
     // What the first phase enters just before itself, if anything.
@@ -1214,8 +1243,19 @@ namespace frames::typestate
     template <auto... Ms>
     struct split_parts<parts<Ms...>>
     {
-      using type = std::tuple<
-        std::conditional_t<connected_on_entry<Ms>, nothing, detail::member_type_t<Ms>>...>;
+      using product_t =
+        product<std::conditional_t<connected_on_entry<Ms>, nothing, detail::member_type_t<Ms>>...>;
+
+      // Takes the parts straight from the sender: a function returning a
+      // product_t might not have its result elided into parts_, which is
+      // [[no_unique_address]].
+      struct type : product_t
+      {
+        template <class S>
+        explicit type(S& sndr)
+          : product_t(take<Ms>(sndr)...)
+        {}
+      };
 
       template <auto M>
       static constexpr std::size_t index = []
@@ -1235,18 +1275,12 @@ namespace frames::typestate
         }
         else if constexpr (read_only)
         {
-          return (std::as_const(sndr.*M));
+          return (std::as_const(detail::part_of(sndr, M)));
         }
         else
         {
-          return static_cast<detail::member_type_t<M>&&>(sndr.*M);
+          return static_cast<detail::member_type_t<M>&&>(detail::part_of(sndr, M));
         }
-      }
-
-      template <class S>
-      static auto make(S& sndr) -> type
-      {
-        return type(take<Ms>(sndr)...);
       }
     };
 
@@ -1256,21 +1290,6 @@ namespace frames::typestate
                          typename split_parts<std::remove_const_t<Parts>>::type,
                          detail::no_parts>;
 
-    template <class... Incoming>
-    static auto make_parts([[maybe_unused]] Incoming&... incoming) -> parts_storage_t
-    {
-      if constexpr (split)
-      {
-        static_assert(sizeof...(Incoming) == 1, "split_sender connects from the incoming sender");
-        return parts_t::make(incoming...);
-      }
-      else
-      {
-        static_assert(sizeof...(Incoming) == 0, "stored_sender binds to the stored sender");
-        return {};
-      }
-    }
-
    public:
     // Under split_sender, `incoming` is the sender being connected; the
     // parts the operation uses are moved out of it, or copied if the
@@ -1279,8 +1298,11 @@ namespace frames::typestate
     phased(Rcvr rcvr, CarriedInit&& carried, Incoming&... incoming)
       : rcvr_(rcvr)
       , carried_(static_cast<CarriedInit&&>(carried))
-      , parts_(make_parts(incoming...))
+      , parts_(incoming...)
     {
+      static_assert(sizeof...(Incoming) == (split ? 1 : 0),
+                    "split_sender connects from the incoming sender, and stored_sender binds to "
+                    "the stored one");
       if constexpr (store_t::rebuilds && std::equality_comparable<Rcvr>)
       {
         // Whatever holds the operation must have it where from_child says.
@@ -1449,16 +1471,16 @@ namespace frames::typestate
       if constexpr (split && read_only)
       {
         static_assert(!connected_on_entry<M>, "the first phase connected this part on entry");
-        return std::as_const(std::get<parts_t::template index<M>>(parts_));
+        return std::as_const(frames::get<parts_t::template index<M>>(parts_));
       }
       else if constexpr (split)
       {
         static_assert(!connected_on_entry<M>, "the first phase connected this part on entry");
-        return (std::get<parts_t::template index<M>>(parts_));
+        return (frames::get<parts_t::template index<M>>(parts_));
       }
       else
       {
-        return (sender().*M);
+        return (detail::part_of(sender(), M));
       }
     }
 
@@ -1467,12 +1489,12 @@ namespace frames::typestate
     {
       if constexpr (!split)
       {
-        return typestate::use_part(sender().*M, static_cast<R&&>(rcvr));
+        return typestate::use_part(detail::part_of(sender(), M), static_cast<R&&>(rcvr));
       }
       else if constexpr (connected_on_entry<M>)
       {
         static_assert(sizeof...(Incoming) == 1, "a part connected on entry comes from the sender");
-        return typestate::use_part(incoming.*M..., static_cast<R&&>(rcvr));
+        return typestate::use_part(detail::part_of(incoming, M)..., static_cast<R&&>(rcvr));
       }
       else
       {
@@ -2014,7 +2036,7 @@ namespace frames::typestate
   };
 
   // Children of one phase that run at once: a count of those still
-  // running. The phase is one, as a base. Each child's completion arrives
+  // running, as a member of the phase. Each child's completion arrives
   // once, with arrive(); the one that returns true is the last, and nothing
   // else will touch the phase, so the operation may end it.
   class join_count
@@ -2037,8 +2059,8 @@ namespace frames::typestate
   };
 
   // Children of one phase that run at once and stop together: a join_count
-  // and a stop source of their own. The phase is one, as a base, so it's set
-  // up before its children, whose environments carry token(). A child's
+  // and a stop source of their own. It's a member of the phase, set up before
+  // its children, whose environments carry token(). A child's
   // completion may arrive with stop_and_arrive() instead, to stop the others
   // first.
   //
@@ -2049,7 +2071,7 @@ namespace frames::typestate
   // can make the last child complete inside this scope's request_stop, and so
   // end the scope there; stdexec's inplace_stop_source allows its own
   // callbacks to destroy it.
-  class join_scope : public join_count
+  class join_scope
   {
     struct forward_stop
     {
@@ -2077,7 +2099,15 @@ namespace frames::typestate
       callback_t callback_;
     };
 
-    using join_count::join_count;
+    explicit join_scope(std::size_t count) noexcept
+      : count_(count)
+    {}
+
+    [[nodiscard]]
+    auto arrive() noexcept -> bool
+    {
+      return count_.arrive();
+    }
 
     [[nodiscard]]
     auto token() const noexcept -> ex::inplace_stop_token
@@ -2095,6 +2125,8 @@ namespace frames::typestate
     }
 
    private:
+    // A member rather than a base, to be standard-layout.
+    join_count              count_;
     ex::inplace_stop_source source_;
   };
 
@@ -2398,11 +2430,11 @@ namespace frames::typestate
   {
     if constexpr (sizeof...(Incoming) == 1)
     {
-      return ((incoming.*M), ...);
+      return (detail::part_of(incoming, M), ...);
     }
     else
     {
-      return (rcvr.bound_sender().*M);
+      return (detail::part_of(rcvr.bound_sender(), M));
     }
   }
 

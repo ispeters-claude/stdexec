@@ -18,7 +18,7 @@ namespace frames::typestate
   template <class... Vs>
   struct just_sender : phased_sender<just_sender<Vs...>>
   {
-    std::tuple<Vs...> values_;
+    product<Vs...> values_;
 
     template <class Self, class... Env>
     static consteval auto get_completion_signatures()
@@ -62,21 +62,21 @@ namespace frames::typestate
           {
             if constexpr (Const)
             {
-              std::apply([this](Vs const &...vs)
-                         { phases_.template finish_copies<ready>(ex::set_value, vs...); },
-                         values(r));
+              frames::apply([this](Vs const &...vs)
+                            { phases_.template finish_copies<ready>(ex::set_value, vs...); },
+                            values(r));
             }
             else
             {
-              std::apply([this](Vs &...vs)
-                         { phases_.template finish<ready>(ex::set_value, std::move(vs)...); },
-                         values(r));
+              frames::apply([this](Vs &...vs)
+                            { phases_.template finish<ready>(ex::set_value, std::move(vs)...); },
+                            values(r));
             }
           },
           this);
       }
 
-      auto values(ready &) noexcept -> maybe_const<Const, std::tuple<Vs...>> &
+      auto values(ready &) noexcept -> maybe_const<Const, product<Vs...>> &
       {
         return phases_.template part<&just_sender::values_>();
       }
@@ -88,6 +88,8 @@ namespace frames::typestate
   template <class... Vs>
   auto just(Vs &&...vs)
   {
-    return just_sender<std::decay_t<Vs>...>{{}, {static_cast<Vs &&>(vs)...}};
+    return just_sender<std::decay_t<Vs>...>{{},
+                                            product<std::decay_t<Vs>...>(
+                                              static_cast<Vs &&>(vs)...)};
   }
 }  // namespace frames::typestate

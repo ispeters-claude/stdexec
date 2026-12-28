@@ -84,11 +84,11 @@ namespace frames::typestate
       struct continuing
       {
         using rcvr_t     = phase_receiver<opstate, Rcvr, continuing_tag<Ts...>>;
-        using received_t = std::tuple<Ts...>;
+        using received_t = product<Ts...>;
         using sndr_t     = std::invoke_result_t<maybe_const<Const, Fn>&, Ts&...>;
 
         explicit continuing(opstate* op)
-          : child(ex::connect(std::apply(op->fn(), op->phases_.template received<continuing>()),
+          : child(ex::connect(frames::apply(op->fn(), op->phases_.template received<continuing>()),
                               rcvr_t{op}))
         {}
 
