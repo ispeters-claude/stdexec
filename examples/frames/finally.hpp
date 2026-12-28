@@ -83,7 +83,7 @@ namespace frames::typestate
                                                   detail::decayed<ex::set_value_t>(),
                                                   detail::decayed<ex::set_error_t>())),
           sent_as_copies(final_failures),
-          eptr_if<any_hand_over_may_throw(initial_sigs) || start_enters<Env...>>());
+          eptr_if<any_copy_may_throw(initial_sigs) || start_enters<Env...>>());
       }
     }
 

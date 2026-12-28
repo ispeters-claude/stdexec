@@ -738,13 +738,6 @@ int main()
       [&] { return ts::let_value(ts::just(big{}), takes_big_ts); },
       [&] { return ts::let_value(ts::just(counted()), let_fn_ts); });
     cost_row(
-      "  ... overlapped_layout",
-      0,
-      "",
-      ts::overlapped_layout(),
-      [&] { return ts::let_value(ts::just(big{}), takes_big_ts); },
-      [&] { return ts::let_value(ts::just(counted()), let_fn_ts); });
-    cost_row(
       "  ... scoped_layout",
       0,
       "",
@@ -777,13 +770,6 @@ int main()
       opstate_size<decltype(exec::finally(ex::just(big{}), ex::just()))>,
       count(exec::finally(ex::just(counted()), ex::just())),
       ts::carried_layout(),
-      [] { return ts::finally(ts::just(big{}), ts::just()); },
-      [] { return ts::finally(ts::just(counted()), ts::just()); });
-    cost_row(
-      "  ... overlapped_layout",
-      0,
-      "",
-      ts::overlapped_layout(),
       [] { return ts::finally(ts::just(big{}), ts::just()); },
       [] { return ts::finally(ts::just(counted()), ts::just()); });
   }
@@ -841,11 +827,7 @@ int main()
                 failure_points(eager_start()));
     std::printf("    eager+split: %2d failure points, each an exception or set_error\n",
                 failure_points(eager_split()));
-    // The same, with let_value's values kept under the other layouts.
-    std::printf("    with overlapped_layout: %2d, %2d and %2d failure points\n",
-                failure_points(eager(), ts::overlapped_layout()),
-                failure_points(forward(), ts::overlapped_layout()),
-                failure_points(eager_start(), ts::overlapped_layout()));
+    // The same, with let_value's values kept under the other layout.
     std::printf("    with scoped_layout:     %2d, %2d and %2d failure points\n",
                 failure_points(eager(), ts::scoped_layout()),
                 failure_points(forward(), ts::scoped_layout()),
@@ -973,10 +955,8 @@ int main()
       std::printf(" sync_wait returned\n");
     };
     trace(eager(), ts::carried_layout(), "eager, carried:");
-    trace(eager(), ts::overlapped_layout(), "eager, overlapped:");
     trace(eager(), ts::scoped_layout(), "eager, scoped:");
     trace(forward(), ts::carried_layout(), "forward, carried:");
-    trace(forward(), ts::overlapped_layout(), "forward, overlapped:");
     trace(forward(), ts::scoped_layout(), "forward, scoped:");
   }
 
@@ -1065,10 +1045,8 @@ int main()
           .c_str());
     };
     show(eager(), ts::carried_layout(), "eager:");
-    show(eager(), ts::overlapped_layout(), "eager, overlapped:");
     show(eager(), ts::scoped_layout(), "eager, scoped:");
     show(forward(), ts::carried_layout(), "forward:");
-    show(forward(), ts::overlapped_layout(), "forward, overlapped:");
     show(forward(), ts::scoped_layout(), "forward, scoped:");
     show(eager_start(), ts::carried_layout(), "eager+start:");
     show(eager_split(), ts::carried_layout(), "eager+split:");

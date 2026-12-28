@@ -106,9 +106,6 @@ namespace frames::typestate
   struct carried_layout  // beside the phases, for the whole operation, as stdexec does
   {};
 
-  struct overlapped_layout  // in the phases, moving across on the stack
-  {};
-
   struct scoped_layout  // beside the phases, for as long as the phase that uses it
   {};
 
@@ -378,12 +375,6 @@ namespace frames::typestate
   inline constexpr bool copy_may_throw = !(std::is_nothrow_constructible_v<std::decay_t<As>, As>
                                            && ...);
 
-  // Whether handing As... to the next phase may throw: it receives decayed
-  // copies, which under overlapped_layout move once more.
-  template <class... As>
-  inline constexpr bool hand_over_may_throw =
-    copy_may_throw<As...> || !(std::is_nothrow_move_constructible_v<std::decay_t<As>> && ...);
-
   namespace detail
   {
     template <template <class...> class Pred, class Sig>
@@ -395,23 +386,13 @@ namespace frames::typestate
 
     template <class... As>
     using copy_may_throw_t = std::bool_constant<copy_may_throw<As...>>;
-
-    template <class... As>
-    using hand_over_may_throw_t = std::bool_constant<hand_over_may_throw<As...>>;
   }  // namespace detail
 
-  // Whether copying, or handing the next phase, the arguments of a
-  // completion in Sigs may throw.
+  // Whether copying the arguments of a completion in Sigs may throw.
   template <class... Sigs>
   consteval auto any_copy_may_throw(ex::completion_signatures<Sigs...>) -> bool
   {
     return (detail::sig_args_satisfy<detail::copy_may_throw_t, Sigs>::value || ...);
-  }
-
-  template <class... Sigs>
-  consteval auto any_hand_over_may_throw(ex::completion_signatures<Sigs...>) -> bool
-  {
-    return (detail::sig_args_satisfy<detail::hand_over_may_throw_t, Sigs>::value || ...);
   }
 
   namespace detail
@@ -635,11 +616,6 @@ namespace frames::typestate
 
     struct no_parts
     {};
-
-    constexpr auto round_up(std::size_t size, std::size_t align) noexcept -> std::size_t
-    {
-      return (size + align - 1) / align * align;
-    }
 
     template <class T>
     inline constexpr std::size_t size_of = sizeof(T);
@@ -1024,16 +1000,13 @@ namespace frames::typestate
   //   carried_layout
   //       beside the phases, in a variant that lives as long as the
   //       operation state; they're constructed in place.
-  //   overlapped_layout
-  //       in the phases' bytes, just before the phase, reusing the dying
-  //       phase's bytes; they're built on the stack first and move once more.
   //   scoped_layout
   //       beside the phases, in a region entered just before the phase and
   //       ended just after it; they're constructed in place. One region
   //       holds one phase's values at a time, so consecutive phases can't
   //       both receive any.
   //
-  // Overlapped or scoped, the values end with the phase that receives them.
+  // Scoped, the values end with the phase that receives them.
   //
   // Where the operation's sender is kept is the Data policy's choice:
   //
@@ -1054,7 +1027,7 @@ namespace frames::typestate
   // touching a phase after it has ended (a child that touches its own state
   // after completing, say) is reported. Bytes the next phase reuses are
   // live again, so this catches what eager teardown leaves dead. The same
-  // goes for values received under overlapped_layout or scoped_layout.
+  // goes for values received under scoped_layout.
 
   // Op is the operation whose member `phases_` this is. An operation stores
   // no receiver that can be rebuilt from where the operation is
@@ -1109,9 +1082,7 @@ namespace frames::typestate
     static constexpr bool always_live = connected_holds_phase && completed_holds_phase
                                      && sizeof...(Rest) == 0 && !slotted
                                      && !requires { typename First::reentered; };
-    static constexpr bool overlapped       = std::is_same_v<Layout, overlapped_layout>;
-    static constexpr bool scoped           = std::is_same_v<Layout, scoped_layout>;
-    static constexpr bool carried_received = !overlapped && !scoped;
+    static constexpr bool scoped = std::is_same_v<Layout, scoped_layout>;
 
     // Whether ending Phase, and the values it received if they end with it,
     // does anything.
@@ -1122,7 +1093,7 @@ namespace frames::typestate
       {
         return false;
       }
-      else if constexpr (carried_received || !receives<Phase>)
+      else if constexpr (!scoped || !receives<Phase>)
       {
         return true;
       }
@@ -1357,8 +1328,7 @@ namespace frames::typestate
     static auto op_of_phase(Phase* phase) noexcept -> Op*
     {
       static_assert(index_of<Phase> != none, "not one of this operation's phases");
-      return op_of_phased(
-        detail::before<phased>(phase, offsetof(phased, storage_) + offset_of<Phase>));
+      return op_of_phased(detail::before<phased>(phase, offsetof(phased, storage_)));
     }
 
     template <class Phase, class Child>
@@ -1414,11 +1384,7 @@ namespace frames::typestate
       requires receives<Phase>
     auto received() noexcept -> received_t<Phase>&
     {
-      if constexpr (overlapped)
-      {
-        return *std::launder(reinterpret_cast<received_t<Phase>*>(storage_.bytes));
-      }
-      else if constexpr (scoped)
+      if constexpr (scoped)
       {
         return *std::launder(reinterpret_cast<received_t<Phase>*>(scoped_.bytes));
       }
@@ -1542,23 +1508,17 @@ namespace frames::typestate
         if constexpr (receives<To>)
         {
           // Built while From and the completion's arguments are alive.
-          auto staged = stage<To>(std::move(bundle.values));
+          receive<To>(std::move(bundle.values));
           leave<From>();
-          bool placed = false;
           STDEXEC_TRY
           {
-            place<To>(staged);
-            placed = true;
             To& to = enter<To>(extra...);
             activate<To>();
             ex::start(to.child);
           }
           STDEXEC_CATCH_ALL
           {
-            if (placed || scoped)
-            {
-              leave_received<To>();
-            }
+            leave_received<To>();
             fail();  // no phase is live
           }
         }
@@ -1581,7 +1541,7 @@ namespace frames::typestate
       }
       STDEXEC_CATCH_ALL
       {
-        settle<From>();  // prepare or staging the values threw: From is live
+        settle<From>();  // prepare or receiving the values threw: From is live
         fail();
       }
     }
@@ -1655,33 +1615,18 @@ namespace frames::typestate
       }
     }
 
-    // Where Phase starts in the phases' bytes: after the values it
-    // received, under overlapped_layout.
-    template <class Phase>
-    static constexpr std::size_t offset_of = []
-    {
-      if constexpr (overlapped && receives<Phase>)
-      {
-        return detail::round_up(sizeof(received_t<Phase>), alignof(Phase));
-      }
-      else
-      {
-        return std::size_t(0);
-      }
-    }();
-
     template <class Phase>
     auto get() noexcept -> Phase&
     {
-      return *std::launder(reinterpret_cast<Phase*>(storage_.bytes + offset_of<Phase>));
+      return *std::launder(reinterpret_cast<Phase*>(storage_.bytes));
     }
 
     template <class Phase, class... Args>
     auto enter(Args&&... args) -> Phase&
     {
       static_assert(index_of<Phase> != none, "not one of this operation's phases");
-      storage_.unpoison(offset_of<Phase> + sizeof(Phase));
-      Phase& phase = *::new (static_cast<void*>(storage_.bytes + offset_of<Phase>))
+      storage_.unpoison(sizeof(Phase));
+      Phase& phase = *::new (static_cast<void*>(storage_.bytes))
                        Phase(static_cast<Args&&>(args)...);
       if constexpr (track_live)
       {
@@ -1702,7 +1647,7 @@ namespace frames::typestate
       {
         leave_received<Phase>();
       }
-      storage_.poison(offset_of<Phase> + sizeof(Phase));
+      storage_.poison(sizeof(Phase));
     }
 
     template <class Phase, class Fn>
@@ -1778,67 +1723,36 @@ namespace frames::typestate
     }
 
     // While the dying phase is alive: constructs the values Phase receives in
-    // place, or under overlapped_layout returns them, built on the stack.
+    // place.
     template <class Phase, class Values>
-    auto stage(Values&& values)
+    void receive(Values&& values)
     {
-      using values_t = received_t<Phase>;
-      if constexpr (overlapped)
+      if constexpr (scoped)
       {
-        return std::make_from_tuple<values_t>(static_cast<Values&&>(values));
-      }
-      else
-      {
-        if constexpr (scoped)
-        {
-          scoped_.unpoison(sizeof(values_t));
-          STDEXEC_TRY
-          {
-            std::apply(
-              [this](auto&&... as)
-              {
-                ::new (static_cast<void*>(scoped_.bytes))
-                  values_t(static_cast<decltype(as)&&>(as)...);
-              },
-              static_cast<Values&&>(values));
-          }
-          STDEXEC_CATCH_ALL
-          {
-            scoped_.poison(sizeof(values_t));
-            STDEXEC_THROW();
-          }
-        }
-        else
+        using values_t = received_t<Phase>;
+        scoped_.unpoison(sizeof(values_t));
+        STDEXEC_TRY
         {
           std::apply(
             [this](auto&&... as)
             {
-              received_.template emplace<index_of<Phase> + 1>(static_cast<decltype(as)&&>(as)...);
+              ::new (static_cast<void*>(scoped_.bytes))
+                values_t(static_cast<decltype(as)&&>(as)...);
             },
             static_cast<Values&&>(values));
         }
-        return nothing_staged();
-      }
-    }
-
-    // Once the dying phase is gone: under overlapped_layout, moves the
-    // staged values into its bytes.
-    template <class Phase, class Staged>
-    void place([[maybe_unused]] Staged& staged)
-    {
-      if constexpr (overlapped)
-      {
-        using values_t = received_t<Phase>;
-        storage_.unpoison(sizeof(values_t));
-        STDEXEC_TRY
-        {
-          ::new (static_cast<void*>(storage_.bytes)) values_t(std::move(staged));
-        }
         STDEXEC_CATCH_ALL
         {
-          storage_.poison(sizeof(values_t));
+          scoped_.poison(sizeof(values_t));
           STDEXEC_THROW();
         }
+      }
+      else
+      {
+        std::apply(
+          [this](auto&&... as)
+          { received_.template emplace<index_of<Phase> + 1>(static_cast<decltype(as)&&>(as)...); },
+          static_cast<Values&&>(values));
       }
     }
 
@@ -1846,22 +1760,12 @@ namespace frames::typestate
     template <class Phase>
     void leave_received() noexcept
     {
-      if constexpr (!carried_received)
+      if constexpr (scoped)
       {
         std::destroy_at(&received<Phase>());
-        if constexpr (overlapped)
-        {
-          storage_.poison(sizeof(received_t<Phase>));
-        }
-        else
-        {
-          scoped_.poison(sizeof(received_t<Phase>));
-        }
+        scoped_.poison(sizeof(received_t<Phase>));
       }
     }
-
-    struct nothing_staged
-    {};
 
     // Enters the completed state from Phase: ends Phase, unless being
     // completed holds it, in which case the destructor will.
@@ -1939,12 +1843,8 @@ namespace frames::typestate
 
     static constexpr bool any_receive = (receives<Rest> || ...);
 
-    static constexpr std::size_t storage_size = std::max(
-      {sizeof(First), (offset_of<Rest> + sizeof(Rest))...});
-    static constexpr std::size_t storage_align = std::max(
-      {alignof(First),
-       alignof(Rest)...,
-       (overlapped ? detail::align_of<received_t<Rest>> : std::size_t(1))...});
+    static constexpr std::size_t storage_size  = std::max({sizeof(First), sizeof(Rest)...});
+    static constexpr std::size_t storage_align = std::max({alignof(First), alignof(Rest)...});
 
     static constexpr std::size_t scoped_size = std::max(
       {detail::size_of<received_t<Rest>>..., std::size_t(0)});
@@ -1952,7 +1852,7 @@ namespace frames::typestate
       {detail::align_of<received_t<Rest>>..., std::size_t(1)});
 
     using carried_values_t =
-      std::conditional_t<carried_received && any_receive,
+      std::conditional_t<!scoped && any_receive,
                          std::variant<std::monostate,
                                       typename detail::or_monostate<received_t<First>>::type,
                                       typename detail::or_monostate<received_t<Rest>>::type...>,

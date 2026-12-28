@@ -99,13 +99,13 @@ The four:
   algorithm only says what it hands over; `phased` places it.
   `carried_layout`, the default, keeps the values beside the phases for as
   long as the operation, as stdexec does, so they're constructed in place.
-  `overlapped_layout` keeps them in the phases' bytes, just before the phase
-  that receives them, so they reuse the earlier phase's bytes, at the price
-  of a move through the stack: data whose destination overlaps its source
-  has to be somewhere else while the source is destroyed. `scoped_layout`
-  keeps them beside the phases, constructed in place, but only for as long
-  as the phase that receives them, and with no `std::variant` index, since
-  the live phase already says which values are there.
+  `scoped_layout` keeps them beside the phases, constructed in place, but
+  only for as long as the phase that receives them, and with no
+  `std::variant` index, since the live phase already says which values are
+  there. Neither lets the values reuse the earlier phase's bytes, which they
+  may refer into: data whose destination overlaps its source has to be
+  somewhere else while the source is destroyed, so that would cost a move
+  through the stack.
 - **Entry**: when the first phase is entered. `connect_entry`, the default,
   enters it in `connect`. `start_entry` enters it in `start`, so a child
   whose `connect` throws makes `start` complete with `set_error` instead of
@@ -232,7 +232,7 @@ the stored sender as well, which is every level's carried data at once.
 | 1 | The four algorithms composed under `sync_wait`. |
 | 2 | `let_value` choosing between an `int` phase and a `string` phase by receiver type alone; errors and stopped passing through. |
 | 3 | Sizes and moves against stdexec's own algorithms. |
-| 4 | Exceptions: from `then`'s function; from every move of a value in turn, under four policies and again under each other layout; and where a throwing child `connect` surfaces under each entry. |
+| 4 | Exceptions: from `then`'s function; from every move of a value in turn, under four policies and again under the other layout; and where a throwing child `connect` surfaces under each entry. |
 | 5 | Bound operations mixed with stdexec senders. |
 | 6 | `repeat_n`: iteration counts, a failing iteration, and copies against `exec::repeat_n`. |
 | 7 | With `-fsanitize=address -DFRAMES_SHOW_USE_AFTER_FINISH`: a child that touches its own state after completing, reported by AddressSanitizer. |
@@ -263,27 +263,23 @@ which requires every sender but the last to send no values, so `s` is
                            -------------   -------------   -------------   -------------   -------------
                            bytes   moves   bytes   moves   bytes   moves   bytes   moves   bytes   moves
 let_value(just(v), fn)*      560   2 (0)     516   3 (0)     516   2 (0)     516   3 (0)     514   3 (0)
-  ... overlapped_layout                      515   4 (0)     515   3 (0)     515   4 (0)     257   4 (0)
   ... scoped_layout                          515   3 (0)     515   2 (0)     515   3 (0)     513   3 (0)
 sequence(s, just(v))         568   2 (0)     514   3 (0)     514   1 (0)     514   3 (0)     514   4 (0)
 then(just(v), fn)             24   3 (0)      12   5 (0)      12   3 (0)      12   5 (0)       8   5 (0)
 when_all of two just(v)     1088   6 (0)    1040   8 (0)    1040   4 (0)    1040   8 (0)    1040   8 (0)
 finally(just(v), just())*    584   2 (0)     536   4 (0)     536   2 (0)     536   4 (0)     528   4 (0)
-  ... overlapped_layout                      536   5 (0)     536   3 (0)     536   5 (0)     272   5 (0)
 
 * with libc++, let_value takes 524 bytes, and finally 544, or 536 under
-  eager+split; under eager+split, let_value's other layouts, sequence and
+  eager+split; under eager+split, let_value's other layout, sequence and
   then take up to 4 bytes more, and when_all 8
 ```
 
 Under `stored_sender`, binding makes values move once, into the root, and
 then be used in place. `forward_results` comes out at or below stdexec in every
-row but the two with `overlapped_layout`, whose extra move buys next to no
-bytes here (see below). `eager_teardown` pays one more move per algorithm
+row. `eager_teardown` pays one more move per algorithm
 that tears down, which puts it above stdexec in every row. The cost of binding is in bytes: the stored sender keeps every level's data
 for the whole operation, so nothing a later phase could reuse is moved out
-of it. That's why `overlapped_layout` saves next to nothing there: `just`'s value
-stays in the stored sender rather than in the first phase.
+of it.
 
 Within the tree, a bound operation stores no pointer to its sender: it asks
 its receiver (`bound_sender()`), whose type names the part of the parent's sender the
@@ -359,7 +355,7 @@ the receiver's environment plus, as with `exec::finally`, the initial
 sender's completion scheduler when it has exactly one kind of completion,
 built with stdexec's own helper. Both children's operations are alive at
 once, so the final sender's operation can't reuse the initial sender's
-bytes, even under `overlapped_layout`; under `stored_sender`, `finally`
+bytes; under `stored_sender`, `finally`
 still comes out 48 bytes smaller than `exec::finally`, and under
 `forward_results` moves as little.
 
@@ -396,15 +392,13 @@ operation and the association, before it completes.
 
 `split_sender` trades the other way. Each operation moves in the data it
 uses, so a value moves once per level rather than once in all, but the data
-lives where its phase does, so `overlapped_layout` saves bytes again.
+lives where its phase does.
 
 `eager_teardown` costs one move of the results per algorithm that tears
-down. `overlapped_layout` trades a move for bytes where the received values
-can reuse the dying phase's bytes. `scoped_layout` costs what
+down. `scoped_layout` costs what
 `carried_layout` does, less the variant's index where alignment doesn't
 absorb it; what it changes is how long the values live. Under
-`eager_teardown` they're destroyed before the operation completes, as they
-are with `overlapped_layout`, rather than with the operation state (section
+`eager_teardown` they're destroyed before the operation completes, rather than with the operation state (section
 8).
 
 Under AddressSanitizer, `phased` poisons the storage no phase occupies.
@@ -415,8 +409,7 @@ use-after-poison at that line. Two limits: bytes the next phase reuses are
 live again, so a transition only catches late accesses beyond the next
 phase's size; and under `forward_results` the last phase is still alive when
 a child returns from completing, so nothing is caught there. Received values
-are poisoned the same way once they end, so under `overlapped_layout` or
-`scoped_layout` with eager teardown, a child that reads `let_value`'s values
+are poisoned the same way once they end, so under `scoped_layout` with eager teardown, a child that reads `let_value`'s values
 after completing is reported too; with `carried_layout` they're still alive
 then. That makes eager teardown worth having at least in checked builds. The
 whole demo runs clean with poisoning on, including the stdexec senders used
@@ -478,7 +471,7 @@ with no latitude like [algorithms.requirements]'s to copy function objects.
 | Policy | Matches [exec] | Differs observably |
 |---|---|---|
 | Ending | `forward_results`: [exec]'s operation states keep their children's operations until they're destroyed. | `eager_teardown` decays what it sends and declares `set_error_t(std::exception_ptr)` where copying can throw (`just` of a type whose move can throw gains one, where [exec.just] never sends an error); destroys its children's operations, and so releases `associate`'s association, before completing; and moves results once more per level. |
-| Layout | `carried_layout`: [exec.let]'s `args` is constructed while the first child's operation is alive and lasts until the operation state is destroyed. | `scoped_layout` and `overlapped_layout` destroy the values before completing with `set_error` when `let_value`'s function or the second `connect` throws; `overlapped_layout` also moves them once more. |
+| Layout | `carried_layout`: [exec.let]'s `args` is constructed while the first child's operation is alive and lasts until the operation state is destroyed. | `scoped_layout` destroys the values before completing with `set_error` when `let_value`'s function or the second `connect` throws. |
 | Entry | `connect_entry`: [exec]'s operation states connect their children in `connect`. | `start_entry` declares `set_error_t(std::exception_ptr)` wherever a first phase connects a child, reports a throwing `connect` with `set_error` from `start` rather than throwing from `connect`, and connects children in `start`. `just`, with no child, is the same under either. |
 | Data | `split_sender`: [exec] moves each level's data into that level's operation, and [exec.let] destroys the first child's operation, data included, before calling the function. | `stored_sender` keeps every level's data until the root is destroyed, so what `let_value`'s first child holds (a function `then` captured, say) is destroyed after the second child has run, not before the function is called; it also moves less. |
 
