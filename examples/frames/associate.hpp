@@ -182,13 +182,17 @@ namespace frames::typestate
 
       using data_t = detail::associate_data<Sndr, Assoc>;
 
+      using makes_t      = std::conditional_t<Const, child_used<Sndr const>, child_connected<Sndr>>;
+      using phase_rcvr_t = phase_receiver<opstate, Rcvr, running_tag, nullptr, void, makes_t>;
+
       // Reading its sender only, the operation binds the wrapped sender in
       // place: under stored_sender, the wrapped sender's operation finds it
       // in the stored sender through its receiver, as any bound operation
       // does; under split_sender, it's connected from the operation's copy.
-      struct bound_rcvr : phase_receiver<opstate, Rcvr, running_tag>
+      struct bound_rcvr : phase_rcvr_t
       {
         template <class ChildOp>
+          requires(makes_t::template made<ChildOp, bound_rcvr>)
         static auto make_receiver_for(ChildOp* child) noexcept -> bound_rcvr
         {
           return {{opstate::from_child(running_tag(), child)}};
@@ -203,26 +207,8 @@ namespace frames::typestate
         }
       };
 
-      using rcvr_t =
-        std::conditional_t<Const, bound_rcvr, phase_receiver<opstate, Rcvr, running_tag>>;
-
-      // A child that Const rules out mustn't even be named: that would
-      // instantiate an operation that insists on being the child its receiver
-      // is rebuilt from.
-      template <class R>
-      struct bound_child
-      {
-        using type = part_child_t<Sndr const, R>;
-      };
-
-      template <class R>
-      struct connected_child
-      {
-        using type = ex::connect_result_t<Sndr, R>;
-      };
-
-      using child_t =
-        typename std::conditional_t<Const, bound_child<rcvr_t>, connected_child<rcvr_t>>::type;
+      using rcvr_t  = std::conditional_t<Const, bound_rcvr, phase_rcvr_t>;
+      using child_t = typename makes_t::template type<rcvr_t>;
 
       struct running
       {

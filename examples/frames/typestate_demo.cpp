@@ -639,6 +639,51 @@ namespace
   {
     std::printf("\n== %s\n", title);
   }
+  // Passes its receiver on, as it is, to the operation of its child, which
+  // isn't at the start of its own.
+  template <class Sndr>
+  struct passing_sender
+  {
+    using sender_concept = ex::sender_t;
+
+    // What ex::connect returns too; see typestate.md for why it isn't asked.
+    template <class Rcvr>
+    using child_t = decltype(std::declval<Sndr>().connect(std::declval<Rcvr>()));
+
+    template <class Rcvr>
+    struct opstate
+    {
+      using operation_state_concept = ex::operation_state_t;
+
+      opstate(Sndr&& sndr, Rcvr rcvr)
+        : child(ex::connect(static_cast<Sndr&&>(sndr), static_cast<Rcvr&&>(rcvr)))
+      {}
+
+      opstate(opstate&&) = delete;
+
+      void start() & noexcept
+      {
+        ex::start(child);
+      }
+
+      void*         something_else = nullptr;
+      child_t<Rcvr> child;
+    };
+
+    template <class Self, class... Env>
+    static consteval auto get_completion_signatures()
+    {
+      return ex::get_completion_signatures<Sndr, Env...>();
+    }
+
+    template <class Rcvr>
+    auto connect(Rcvr rcvr) && -> opstate<Rcvr>
+    {
+      return opstate<Rcvr>(static_cast<Sndr&&>(sndr), static_cast<Rcvr&&>(rcvr));
+    }
+
+    Sndr sndr;
+  };
 }  // namespace
 
 int main()
@@ -1220,5 +1265,19 @@ int main()
     show.template operator()<stored, false, true>("names the sender:");
     show.template operator()<stored, false, false>("neither:");
     show.template operator()<split, false, false>("neither, asking for split_sender:");
+  }
+
+  {
+    section("15. A receiver passed on to another operation is stored there");
+    // The operation inside passing_sender's gets then's receiver, but then
+    // can only be found from passing_sender's own operation.
+    auto add_one = [](int i) noexcept
+    {
+      return i + 1;
+    };
+    auto passing  = passing_sender<decltype(ts::just(20))>{ts::just(20)};
+    auto [direct] = ex::sync_wait(ts::then(ts::just(20), add_one)).value();
+    auto [passed] = ex::sync_wait(ts::then(std::move(passing), add_one)).value();
+    std::printf("    directly: %d; passed on: %d\n", direct, passed);
   }
 }

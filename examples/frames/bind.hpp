@@ -31,9 +31,14 @@
  *       environments get forwarded to operations bound to other senders.
  *
  * With a receiver that's also inlinable (stdexec::inlinable_receiver), the
- * operation then need store neither. An inlinable receiver is only for the
- * operation that its own parent holds: a sender whose bind or connect passes
- * its receiver on, as it is, to an operation it holds must wrap it first.
+ * operation then need store neither. An inlinable receiver should be so only
+ * for the operation that its own parent holds, since a sender's bind or
+ * connect may pass its receiver on, as it is, to an operation inside its own.
+ * A receiver can tell by asking the sender what its bind or connect returns,
+ * while the operation that wants to know is still incomplete. So bind and
+ * connect should name their return types: deducing one instantiates the
+ * operation, so the answer isn't known yet when the operation asks, and it
+ * stores its receiver.
  *
  * Bind the senders you already have, and connect the ones you've just made:
  * binding one of those means storing it first.
@@ -60,13 +65,68 @@ namespace frames
                           std::remove_const_t<Sndr>>;
   };
 
+  namespace detail
+  {
+    // This names the operation's type and no more: an expression that made an
+    // operation would need its class to be complete, which it isn't while it
+    // asks its receiver whether it's inlinable.
+    template <class Sndr, class Rcvr>
+    using member_bind_t = decltype(std::declval<Sndr&>().bind(std::declval<Rcvr>()));
+
+    template <class Sndr, class Rcvr>
+    concept has_bind = requires { typename member_bind_t<Sndr, Rcvr>; };
+
+    // What connecting a Sndr that stays where it is gives connect: an rvalue
+    // of it, or if it's const, an lvalue if that can be connected and
+    // otherwise a copy.
+    template <class Sndr, class Rcvr>
+    struct in_place
+    {
+      using type = Sndr&&;
+    };
+
+    template <class Sndr, class Rcvr>
+    struct in_place<Sndr const, Rcvr>
+    {
+      using type = Sndr;
+    };
+
+    template <class Sndr, class Rcvr>
+      requires requires { typename ex::connect_result_t<Sndr const &, Rcvr>; }
+    struct in_place<Sndr const, Rcvr>
+    {
+      using type = Sndr const &;
+    };
+
+    template <class Sndr, class Rcvr>
+    using in_place_t = typename in_place<Sndr, Rcvr>::type;
+
+    template <class Sndr, class Rcvr>
+    using connect_in_place_t = ex::connect_result_t<in_place_t<Sndr, Rcvr>, Rcvr>;
+
+    // What bind returns. The type it doesn't return is never named: naming
+    // what connect returns may instantiate an operation too soon, as above.
+    template <class Sndr, class Rcvr>
+    struct bind_result
+    {
+      using type = connect_in_place_t<Sndr, Rcvr>;
+    };
+
+    template <class Sndr, class Rcvr>
+      requires has_bind<Sndr, Rcvr>
+    struct bind_result<Sndr, Rcvr>
+    {
+      using type = member_bind_t<Sndr, Rcvr>;
+    };
+  }  // namespace detail
+
   struct bind_t
   {
     template <class Sndr, class Rcvr>
       requires ex::sender<std::remove_const_t<Sndr>> && ex::receiver<Rcvr>
-    auto operator()(Sndr& sndr, Rcvr rcvr) const
+    auto operator()(Sndr& sndr, Rcvr rcvr) const -> typename detail::bind_result<Sndr, Rcvr>::type
     {
-      if constexpr (requires { sndr.bind(static_cast<Rcvr&&>(rcvr)); })
+      if constexpr (detail::has_bind<Sndr, Rcvr>)
       {
         return sndr.bind(static_cast<Rcvr&&>(rcvr));
       }
@@ -84,20 +144,10 @@ namespace frames
     // What bind does for a sender that can't be bound: connects it, moving
     // from it only if it isn't const.
     template <class Sndr, class Rcvr>
-    static auto connect_in_place(Sndr& sndr, Rcvr rcvr)
+    static auto connect_in_place(Sndr& sndr, Rcvr rcvr) -> detail::connect_in_place_t<Sndr, Rcvr>
     {
-      if constexpr (!std::is_const_v<Sndr>)
-      {
-        return ex::connect(static_cast<Sndr&&>(sndr), static_cast<Rcvr&&>(rcvr));
-      }
-      else if constexpr (requires { ex::connect(sndr, static_cast<Rcvr&&>(rcvr)); })
-      {
-        return ex::connect(sndr, static_cast<Rcvr&&>(rcvr));
-      }
-      else
-      {
-        return ex::connect(std::remove_const_t<Sndr>(sndr), static_cast<Rcvr&&>(rcvr));
-      }
+      return ex::connect(static_cast<detail::in_place_t<Sndr, Rcvr>>(sndr),
+                         static_cast<Rcvr&&>(rcvr));
     }
   };
 

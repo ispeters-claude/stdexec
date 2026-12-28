@@ -243,6 +243,7 @@ the stored sender as well, which is every level's carried data at once.
 | 12 | `associate` keeping its scope's association until its operation is destroyed, under every policy, as `stdexec::associate` does, and completing with `set_stopped()` when its scope refuses one. |
 | 13 | Connecting a sender as an lvalue, twice, and the copies that costs against stdexec's algorithms. |
 | 14 | `bind` under a parent that isn't one of these algorithms, with each kind of receiver, and the bytes each costs. |
+| 15 | A sender that passes its receiver on to an operation inside its own, which stores it. |
 
 Costs (x86-64; GCC 14 and Clang 18, with libstdc++ or libc++, agree except
 where noted; "eager+start" is `eager_teardown` with `start_entry`, and
@@ -316,11 +317,27 @@ trivially destructible either and doesn't need to know.
 Only the algorithm knows which child completes through which receiver, so
 each names, for each of its tags, the operation that holds a child
 (`from_child`). `phased` asserts that the receiver it rebuilds equals the one
-it was connected with, and rebuilding one from an operation of another type
-doesn't compile. That rules out a child whose `connect` or `bind` hands its
-receiver, unwrapped, to an operation inside its own: the receiver claims to be
-inlinable for any operation, since the type of the right one depends on the
-receiver's.
+it was connected with.
+
+A receiver can be rebuilt only from its own child, but it may be handed to
+others: a sender's `connect` may pass its receiver on, as it is, to an
+operation inside its own (section 15). So a receiver says it's inlinable only
+for the type its child has, which it finds by asking the child's sender what
+its `connect` or `bind` returns, and the inner operation stores the receiver.
+The question comes while the operation that asks is still being instantiated,
+which has two consequences:
+
+- `connect` and `bind` name their return types here. Deducing one
+  instantiates the operation, which would then ask about a type that isn't
+  deduced yet, be told no, and store a receiver that it needn't.
+- A sender that passes its receiver on can't name the type of the operation
+  inside its own with `connect_result_t`. `connect` says whether it can throw,
+  and that depends on the operation's destructor, so `connect_result_t`
+  instantiates the inner operation; it asks the receiver about its child, whose
+  type is the one being named; and the program is ill-formed. The type of the
+  sender's own `connect` call does without. [exec.connect] makes `connect`
+  expression-equivalent to that call, so no implementation of it can avoid
+  this.
 
 `when_all` keeps its children's values in its phase until the last child
 completes, as stdexec's does, and moves them less often under

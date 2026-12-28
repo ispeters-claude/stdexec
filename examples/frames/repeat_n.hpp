@@ -57,7 +57,12 @@ namespace frames::typestate
       {};
 
       using parts_t = maybe_const<Const, parts<&repeat_n_sender::sndr_>>;
-      using rcvr_t  = phase_receiver<opstate, Rcvr, iteration_tag, &repeat_n_sender::sndr_>;
+      using rcvr_t  = phase_receiver<opstate,
+                                     Rcvr,
+                                     iteration_tag,
+                                     &repeat_n_sender::sndr_,
+                                     void,
+                                     child_used<Sndr const>>;
       using child_t = part_child_t<Sndr const, rcvr_t>;
 
       struct carried

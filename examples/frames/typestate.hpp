@@ -812,6 +812,11 @@ namespace frames::typestate
     Sndr* sndr;
   };
 
+  // Whether Rcvr's environment asks for stored_sender.
+  template <class Rcvr>
+  inline constexpr bool asks_for_stored_sender =
+    std::is_same_v<typename policies_of_t<ex::env_of_t<Rcvr>>::data, stored_sender>;
+
   // Whether an operation made from a sender used as Self only reads the
   // sender: when it's bound without consuming (Self is const), or connected
   // as an lvalue, which copies it and reads the copy.
@@ -836,10 +841,30 @@ namespace frames::typestate
   // is, so the child is bound to it (see bind.hpp); under split_sender the
   // child is connected. Either way it consumes the part unless it's const.
 
-  template <class Sndr, class Rcvr>
-  auto use_part(Sndr& sndr, Rcvr rcvr)
+  namespace detail
   {
-    if constexpr (std::is_same_v<typename policies_of_t<ex::env_of_t<Rcvr>>::data, stored_sender>)
+    template <class Sndr, class Rcvr>
+    struct part_child
+    {
+      using type = frames::detail::connect_in_place_t<Sndr, Rcvr>;
+    };
+
+    template <class Sndr, class Rcvr>
+      requires asks_for_stored_sender<Rcvr>
+    struct part_child<Sndr, Rcvr>
+    {
+      using type = bind_result_t<Sndr, Rcvr>;
+    };
+  }  // namespace detail
+
+  // Sndr may be const, for a child that only reads it.
+  template <class Sndr, class Rcvr>
+  using part_child_t = typename detail::part_child<Sndr, Rcvr>::type;
+
+  template <class Sndr, class Rcvr>
+  auto use_part(Sndr& sndr, Rcvr rcvr) -> part_child_t<Sndr, Rcvr>
+  {
+    if constexpr (asks_for_stored_sender<Rcvr>)
     {
       return frames::bind(sndr, static_cast<Rcvr&&>(rcvr));
     }
@@ -849,9 +874,47 @@ namespace frames::typestate
     }
   }
 
-  // Sndr may be const, for a child that only reads it.
-  template <class Sndr, class Rcvr>
-  using part_child_t = decltype(typestate::use_part(std::declval<Sndr&>(), std::declval<Rcvr>()));
+  namespace detail
+  {
+    // Whether Op is the operation that a Sndr's member connect, or bind,
+    // returns for a Rcvr. For Op's receiver to ask while Op is incomplete,
+    // which rules out stdexec::connect: it checks whether connecting throws,
+    // so it needs Op to be complete.
+    template <class Op, class Sndr, class Rcvr>
+    concept connected_from =
+      std::same_as<Op, decltype(std::declval<Sndr>().connect(std::declval<Rcvr>()))>;
+
+    template <class Op, class Sndr, class Rcvr>
+    concept bound_to = std::same_as<Op, frames::detail::member_bind_t<Sndr, Rcvr>>;
+  }  // namespace detail
+
+  // How a phase makes the child that completes through a phase_receiver: with
+  // use_part from a Sndr, or by connecting a Sndr. made says whether Op is
+  // that child, never wrongly saying that it is unless a domain has replaced
+  // Sndr with something that connects Sndr to the very same receiver; op_of
+  // then doesn't compile.
+  template <class Sndr>
+  struct child_used
+  {
+    template <class Rcvr>
+    using type = part_child_t<Sndr, Rcvr>;
+
+    template <class Op, class Rcvr>
+    static constexpr bool made = (asks_for_stored_sender<Rcvr> && detail::bound_to<Op, Sndr, Rcvr>)
+                              || detail::connected_from<Op, Sndr, Rcvr>
+                              || detail::connected_from<Op, Sndr&, Rcvr>
+                              || detail::connected_from<Op, std::remove_const_t<Sndr>, Rcvr>;
+  };
+
+  template <class Sndr>
+  struct child_connected
+  {
+    template <class Rcvr>
+    using type = ex::connect_result_t<Sndr, Rcvr>;
+
+    template <class Op, class Rcvr>
+    static constexpr bool made = detail::connected_from<Op, Sndr, Rcvr>;
+  };
 
   //////////////////////////////////////////////////////////////////////////////
   // phased: an operation's receiver, a carried region that lives as long as
@@ -2045,6 +2108,25 @@ namespace frames::typestate
     }
   }
 
+  namespace detail
+  {
+    // How a phase_receiver's child is made, if it doesn't say.
+    template <class Makes, class Op, auto Part>
+    struct makes_of
+    {
+      using type = Makes;
+    };
+
+    template <class Op, auto Part>
+    struct makes_of<void, Op, Part>
+    {
+      using type = child_used<maybe_const<bound_const<Op>::value, member_type_t<Part>>>;
+    };
+
+    template <class Makes, class Op, auto Part>
+    using makes_of_t = typename makes_of<Makes, Op, Part>::type;
+  }  // namespace detail
+
   // The receiver a phase's child completes through. `Tag` names the phase,
   // or the child when a phase runs several; `Part`, if not null, points to
   // the part of the operation's sender the child is made from, which the
@@ -2056,13 +2138,26 @@ namespace frames::typestate
   // up front because the operation is incomplete while its phases' children
   // are declared. It should carry over the receiver's environment, policies
   // included, adding or replacing what it must; env_with does that.
-  template <class Op, class Rcvr, class Tag, auto Part = nullptr, class Env = void>
+  //
+  // `Makes`, if not void, says how the phase makes the child (child_used or
+  // child_connected); otherwise it's made from Part with use_part. It's how
+  // the receiver knows its own child, the only operation it can be rebuilt
+  // from: a child that hands it on, as it is, to an operation inside its own
+  // gets an operation that stores it.
+  template <class Op,
+            class Rcvr,
+            class Tag,
+            auto Part   = nullptr,
+            class Env   = void,
+            class Makes = void>
   struct phase_receiver
   {
     using receiver_concept = ex::receiver_t;
     using within_phases_t  = void;
 
+    // Op is still incomplete when its child asks, so this can't ask Op.
     template <class ChildOp>
+      requires(detail::makes_of_t<Makes, Op, Part>::template made<ChildOp, phase_receiver>)
     static auto make_receiver_for(ChildOp* child) noexcept -> phase_receiver
     {
       return {Op::from_child(Tag(), child)};
@@ -2116,6 +2211,23 @@ namespace frames::typestate
     Op* op;
   };
 
+  // What a phase-based sender's bind returns (see bind_sender).
+  template <class Sndr, class Rcvr>
+  inline constexpr bool finds_sender = names_sender<Rcvr, Sndr> && asks_for_stored_sender<Rcvr>;
+
+  // A class, so that a sender's own base can name it before the sender is
+  // complete.
+  template <class Sndr, class Rcvr>
+  struct bound
+  {
+    using type = typename std::remove_const_t<Sndr>::template opstate<
+      std::conditional_t<finds_sender<Sndr, Rcvr>, Rcvr, naming_receiver<Sndr, Rcvr>>,
+      std::is_const_v<Sndr>>;
+  };
+
+  template <class Sndr, class Rcvr>
+  using bound_t = typename bound<Sndr, Rcvr>::type;
+
   // The receiver the root binds its sender with: the caller's receiver, plus
   // where the stored sender is. Every bound operation below finds its own
   // sender through its receiver, and rebuilds that receiver from its own
@@ -2128,6 +2240,7 @@ namespace frames::typestate
     using within_phases_t  = void;
 
     template <class ChildOp>
+      requires detail::bound_to<ChildOp, Sndr, root_receiver>
     static auto make_receiver_for(ChildOp* child) noexcept -> root_receiver
     {
       return {Root::from_child(child)};
@@ -2178,7 +2291,7 @@ namespace frames::typestate
   struct root
   {
     using rcvr_t = root_receiver<root, maybe_const<Const, Sndr>, Rcvr>;
-    using op_t   = decltype(std::declval<maybe_const<Const, Sndr>&>().bind(std::declval<rcvr_t>()));
+    using op_t   = frames::detail::member_bind_t<maybe_const<Const, Sndr>, rcvr_t>;
 
     using store_t = receiver_store<root, Rcvr>;
 
@@ -2233,21 +2346,32 @@ namespace frames::typestate
   // moves the sender's parts out of it, or copies them from a sender
   // connected as an lvalue.
   template <class Sndr, class Rcvr>
-  auto connect_sender(Sndr& sndr, Rcvr rcvr)
+  struct connected
   {
-    using sndr_t          = std::remove_const_t<Sndr>;
-    constexpr bool lvalue = std::is_const_v<Sndr>;
-    if constexpr (std::is_same_v<typename policies_of_t<ex::env_of_t<Rcvr>>::data, split_sender>)
+    using type = typename std::remove_const_t<Sndr>::template opstate<Rcvr, std::is_const_v<Sndr>>;
+  };
+
+  template <class Sndr, class Rcvr>
+    requires asks_for_stored_sender<Rcvr>
+  struct connected<Sndr, Rcvr>
+  {
+    using type = root<std::remove_const_t<Sndr>, Rcvr, std::is_const_v<Sndr>>;
+  };
+
+  template <class Sndr, class Rcvr>
+  using connected_t = typename connected<Sndr, Rcvr>::type;
+
+  template <class Sndr, class Rcvr>
+  auto connect_sender(Sndr& sndr, Rcvr rcvr) -> connected_t<Sndr, Rcvr>
+  {
+    using op_t = connected_t<Sndr, Rcvr>;
+    if constexpr (asks_for_stored_sender<Rcvr>)
     {
-      return typename sndr_t::template opstate<Rcvr, lvalue>(static_cast<Rcvr&&>(rcvr), sndr);
-    }
-    else if constexpr (lvalue)
-    {
-      return root<sndr_t, Rcvr, true>(sndr, static_cast<Rcvr&&>(rcvr));
+      return op_t(static_cast<Sndr&&>(sndr), static_cast<Rcvr&&>(rcvr));
     }
     else
     {
-      return root<sndr_t, Rcvr>(static_cast<Sndr&&>(sndr), static_cast<Rcvr&&>(rcvr));
+      return op_t(static_cast<Rcvr&&>(rcvr), sndr);
     }
   }
 
@@ -2255,22 +2379,17 @@ namespace frames::typestate
   // operation that finds the sender through its receiver, which keeps a
   // pointer to the sender if it couldn't name it already.
   template <class Sndr, class Rcvr>
-  auto bind_sender(Sndr& sndr, Rcvr rcvr)
+  auto bind_sender(Sndr& sndr, Rcvr rcvr) -> bound_t<Sndr, Rcvr>
   {
-    using sndr_t          = std::remove_const_t<Sndr>;
-    constexpr bool lvalue = std::is_const_v<Sndr>;
-    if constexpr (names_sender<Rcvr, Sndr>
-                  && std::is_same_v<typename policies_of_t<ex::env_of_t<Rcvr>>::data,
-                                    stored_sender>)
+    using op_t = bound_t<Sndr, Rcvr>;
+    if constexpr (finds_sender<Sndr, Rcvr>)
     {
       STDEXEC_ASSERT(std::addressof(rcvr.bound_sender()) == std::addressof(sndr));
-      return typename sndr_t::template opstate<Rcvr, lvalue>(static_cast<Rcvr&&>(rcvr));
+      return op_t(static_cast<Rcvr&&>(rcvr));
     }
     else
     {
-      using naming_t = naming_receiver<Sndr, Rcvr>;
-      return typename sndr_t::template opstate<naming_t, lvalue>(
-        naming_t{static_cast<Rcvr&&>(rcvr), std::addressof(sndr)});
+      return op_t(naming_receiver<Sndr, Rcvr>{static_cast<Rcvr&&>(rcvr), std::addressof(sndr)});
     }
   }
 
@@ -2289,13 +2408,17 @@ namespace frames::typestate
   // sender, bound through a const reference or connected as an lvalue. It
   // connects, under either Data policy, and binds to a stored sender. The
   // base comes first, so Derived is initialized as {{}, ...}.
+  //
+  // These name their return types rather than deduce them, so that the type
+  // of a phase's child is known before the child's class is instantiated,
+  // which is when the child asks its receiver whether it's inlinable.
   template <class Derived, class Binding = may_consume>
   struct phased_sender
   {
     using sender_concept = ex::sender_t;
 
     template <class Rcvr>
-    auto connect(Rcvr rcvr) &&
+    auto connect(Rcvr rcvr) && -> connected_t<Derived, Rcvr>
     {
       return connect_sender(static_cast<Derived&>(*this), static_cast<Rcvr&&>(rcvr));
     }
@@ -2304,20 +2427,20 @@ namespace frames::typestate
     // sender and only reads the copy, as when it's bound without consuming.
     template <class Rcvr>
       requires std::copy_constructible<Derived>
-    auto connect(Rcvr rcvr) const &
+    auto connect(Rcvr rcvr) const & -> connected_t<Derived const, Rcvr>
     {
       return connect_sender(static_cast<Derived const &>(*this), static_cast<Rcvr&&>(rcvr));
     }
 
     template <class Rcvr>
       requires std::is_same_v<Binding, may_consume>
-    auto bind(Rcvr rcvr) &
+    auto bind(Rcvr rcvr) & -> bound_t<Derived, Rcvr>
     {
       return bind_sender(static_cast<Derived&>(*this), static_cast<Rcvr&&>(rcvr));
     }
 
     template <class Rcvr>
-    auto bind(Rcvr rcvr) const &
+    auto bind(Rcvr rcvr) const & -> bound_t<Derived const, Rcvr>
     {
       return bind_sender(static_cast<Derived const &>(*this), static_cast<Rcvr&&>(rcvr));
     }
